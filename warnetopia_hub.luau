@@ -393,11 +393,84 @@ local function notify(title, content)
     end)
 end
 
+-- Keep Rayfield Gen2 window inside viewport so it never sticks off-screen
+local function getRayfieldFrame()
+    local ok, hui = pcall(function() return gethui and gethui() or game:GetService("CoreGui") end)
+    if not ok or not hui then return nil end
+    for _, sg in ipairs(hui:GetChildren()) do
+        if sg:IsA("ScreenGui") then
+            local f = sg:FindFirstChild("Warnetopia Hub")
+            if f and f:IsA("GuiObject") then
+                return f
+            end
+        end
+    end
+    return nil
+end
+
+local function clampWindow(forceCenter)
+    local f = getRayfieldFrame()
+    local cam = workspace.CurrentCamera
+    if not f or not cam then return end
+    local vp = cam.ViewportSize
+    if vp.X <= 0 or vp.Y <= 0 then return end
+    local sz = f.AbsoluteSize
+    local anc = f.AnchorPoint
+    if forceCenter then
+        f.Position = UDim2.fromOffset(math.round(vp.X * 0.5), math.round(vp.Y * 0.5))
+        return
+    end
+    local minX = sz.X * anc.X + 12
+    local maxX = math.max(minX, vp.X - sz.X * (1 - anc.X) - 12)
+    local minY = sz.Y * anc.Y + 12
+    local maxY = math.max(minY, vp.Y - sz.Y * (1 - anc.Y) - 12)
+    local top = f.AbsolutePosition.Y
+    local left = f.AbsolutePosition.X
+    if top < 8 or top + sz.Y > vp.Y - 8 or left < 8 or left + sz.X > vp.X - 8 then
+        local cx = math.clamp(left + sz.X * anc.X, minX, maxX)
+        local cy = math.clamp(top + sz.Y * anc.Y, minY, maxY)
+        f.Position = UDim2.fromOffset(math.round(cx), math.round(cy))
+    end
+end
+
+task.defer(function()
+    task.wait(0.25)
+    clampWindow(true)
+end)
+
+-- Track failed buys / placements so Smart Progression never gets stuck on one item
+local blockedBuyUntil = {}
+local recentBuyAt = {}
+local lastBuyAttemptId = nil
+local lastBuyAttemptAt = 0
+
+local function markBuyAttempt(id)
+    lastBuyAttemptId = id
+    lastBuyAttemptAt = os.clock()
+    recentBuyAt[id] = os.clock()
+end
+
+trackConn(Remotes:WaitForChild("Toast").OnClientEvent, function(data)
+    if type(data) == "table" and data.bad and lastBuyAttemptId and (os.clock() - lastBuyAttemptAt < 2.5) then
+        blockedBuyUntil[lastBuyAttemptId] = os.clock() + 45
+    end
+end)
+
+local function isOsShopBuyable(id, item, snap)
+    if not item or not item.price or item.price <= 0 then return false end
+    if item.town or item.retired or item.secret or item.showcase or item.needsHome or item.exclusive then return false end
+    if Catalog.isMahakarya and Catalog.isMahakarya(id) then return false end
+    if item.plus and not (snap and snap.plus) then return false end
+    if item.vip and not (snap and snap.vip) then return false end
+    if blockedBuyUntil[id] and os.clock() < blockedBuyUntil[id] then return false end
+    return true
+end
+
 -- Helper to locate item upgrade tiers by slot/kind
-local function getUnlockedByKind(kind, maxLevel)
+local function getUnlockedByKind(kind, maxLevel, snap)
     local list = {}
     for id, item in pairs(Catalog.BY_ID) do
-        if item.kind == kind and not item.plus and not item.vip and not item.mahakarya and not item.exclusive and not item.townOnly and item.price and item.price > 0 then
+        if item.kind == kind and isOsShopBuyable(id, item, snap) then
             if (item.level or 1) <= maxLevel then
                 table.insert(list, item)
             end
@@ -492,6 +565,13 @@ tabHome:CreateButton({
     callback = function()
         sendAction("saveNow", {})
         notify("Saved", "Requested server save.")
+    end,
+})
+
+tabHome:CreateButton({
+    name = "Center UI Window",
+    callback = function()
+        clampWindow(true)
     end,
 })
 
@@ -679,6 +759,11 @@ local function runSmartStep(force)
                                 if compatible and curItem and itemScore(invItem) > itemScore(curItem) then
                                     return act("Swap upgrade: " .. curItem.name .. " -> " .. invItem.name, function()
                                         sendAction("store", { uid = rec.uid })
+                                        task.delay(0.35, function()
+                                            if isAlive() then
+                                                sendAction("place", { item = itemId, pose = { p = rec.p, s = sockName } })
+                                            end
+                                        end)
                                     end)
                                 end
                             end
@@ -782,11 +867,12 @@ local function runSmartStep(force)
                 for _, nk in ipairs(neededKinds) do
                     local sockName = Catalog.SOCKET_OF_KIND[nk]
                     if sockName and not PlaceLogic.childOf(rec, sockName, view) then
-                        local candidates = getUnlockedByKind(nk, level)
+                        local candidates = getUnlockedByKind(nk, level, snap)
                         for _, cand in ipairs(candidates) do
                             local okSocket = PlaceLogic.socket(cand, rec, view)
                             if okSocket and okSocket.ok and spendable >= cand.price then
                                 return act("Complete Desk: buy " .. cand.name, function()
+                                    markBuyAttempt(cand.id)
                                     sendAction("buy", { id = cand.id })
                                 end)
                             end
@@ -806,9 +892,10 @@ local function runSmartStep(force)
         local priorityIds = { "trash_bin", "ac_unit", "snack_rack", "fridge", "stove", "coffee_machine", "arcade" }
         for _, id in ipairs(priorityIds) do
             local item = Catalog.BY_ID[id]
-            if item and (placedCounts[id] or 0) == 0 and (snap.inventory[id] or 0) == 0 and level >= (item.level or 1) and spendable >= item.price then
+            if item and isOsShopBuyable(id, item, snap) and (placedCounts[id] or 0) == 0 and (snap.inventory[id] or 0) == 0 and level >= (item.level or 1) and spendable >= item.price then
                 if findPoseForItem(id, view) then
                     return act("Buy Facility: " .. item.name, function()
+                        markBuyAttempt(id)
                         sendAction("buy", { id = id })
                     end)
                 end
@@ -816,20 +903,19 @@ local function runSmartStep(force)
         end
     end
 
-    -- 7. Upgrade lowest-tier part on existing non-busy desks
+    -- 7. Upgrade lowest-tier part on existing non-busy desks (BUY FIRST -> Step 1b swaps safely)
     if S_FLAGS.smartUpgrade then
         local bestUpgrade = nil
         for _, rec in pairs(view.objects) do
             if rec.p and not view.busy[rec.p] then
                 local cur = Catalog.BY_ID[rec.id]
                 if cur and (cur.kind == "unit_pc" or cur.kind == "display" or cur.kind == "keyboard" or cur.kind == "mouse" or cur.kind == "seat" or cur.kind == "unit_console") then
-                    local candidates = getUnlockedByKind(cur.kind, level)
+                    local candidates = getUnlockedByKind(cur.kind, level, snap)
                     for _, cand in ipairs(candidates) do
                         if itemScore(cand) > itemScore(cur) and spendable >= cand.price then
-                            -- Check compatibility (don't put tvOnly on pc desk)
                             local desk = view.objects[rec.p]
                             local mode = desk and PlaceLogic.stationMode(desk, view)
-                            local okMode = not (mode == "pc" and cand.tvOnly)
+                            local okMode = not (mode == "pc" and cand.tvOnly) and not (mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse"))
                             if okMode then
                                 local gain = itemScore(cand) - itemScore(cur)
                                 if not bestUpgrade or cand.price < bestUpgrade.cand.price then
@@ -842,9 +928,8 @@ local function runSmartStep(force)
             end
         end
         if bestUpgrade then
-            return act("Upgrade Part: " .. bestUpgrade.cur.name .. " -> " .. bestUpgrade.cand.name, function()
-                sendAction("store", { uid = bestUpgrade.rec.uid })
-                task.wait(0.25)
+            return act("Upgrade Part: buy " .. bestUpgrade.cand.name .. " (replaces " .. bestUpgrade.cur.name .. ")", function()
+                markBuyAttempt(bestUpgrade.cand.id)
                 sendAction("buy", { id = bestUpgrade.cand.id })
             end)
         end
@@ -852,7 +937,7 @@ local function runSmartStep(force)
 
     -- 8. Expand Desks (if space exists in owned rooms)
     if S_FLAGS.smartExpandDesks then
-        local desks = getUnlockedByKind("desk", level)
+        local desks = getUnlockedByKind("desk", level, snap)
         local chosenDesk = nil
         for _, d in ipairs(desks) do
             if not d.consoleOnly and spendable >= d.price + 280000 then
@@ -864,6 +949,7 @@ local function runSmartStep(force)
         end
         if chosenDesk then
             return act("Expand Station: buy " .. chosenDesk.name, function()
+                markBuyAttempt(chosenDesk.id)
                 sendAction("buy", { id = chosenDesk.id })
             end)
         end
@@ -893,12 +979,13 @@ local function runSmartStep(force)
         end
     end
 
-    -- 10. Sell extra/replaced parts from bag if enabled
+    -- 10. Sell extra/replaced common parts from bag if enabled (never sell rare/mahakarya/recent buys)
     if S_FLAGS.smartSellJunk and snap.inventory then
         for itemId, qty in pairs(snap.inventory) do
             if qty > 0 then
                 local item = Catalog.BY_ID[itemId]
-                if item and item.price and item.price > 0 and item.place ~= "stock" then
+                local recent = recentBuyAt[itemId] and (os.clock() - recentBuyAt[itemId] < 6)
+                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) and not recent then
                     return act("Sell Bag Item: " .. item.name .. " x" .. qty, function()
                         sendAction("sellBag", { id = itemId, qty = qty })
                     end)
@@ -932,7 +1019,7 @@ local optionToId = {}
 do
     local sorted = {}
     for id, item in pairs(Catalog.BY_ID) do
-        if item.price and item.price > 0 and not item.mahakarya and not item.exclusive then
+        if isOsShopBuyable(id, item, getSnap()) then
             table.insert(sorted, item)
         end
     end
@@ -1177,6 +1264,11 @@ tabMisc:CreateButton({
 })
 
 tabMisc:CreateButton({
+    name = "Center UI Window",
+    callback = function() clampWindow(true) end,
+})
+
+tabMisc:CreateButton({
     name = "Unload Hub",
     callback = function()
         fullCleanup()
@@ -1402,12 +1494,22 @@ task.spawn(function()
                 end
             end
 
-            -- Auto Serve Queue
+            -- Auto Serve Queue (only when at least one free complete station exists)
             if S_FLAGS.autoServeQueue and snap.queue and #snap.queue > 0 then
-                for _, cust in ipairs(snap.queue) do
-                    if cust and cust.id then
-                        sendAction("assign", { desk = "auto", id = cust.id })
-                        sendAction("serveQueued", { id = cust.id })
+                local hasFree = false
+                for _, st in ipairs(snap.stations or {}) do
+                    if st.complete and not st.broken and not st.busy then
+                        hasFree = true
+                        break
+                    end
+                end
+                if hasFree then
+                    for _, cust in ipairs(snap.queue) do
+                        if cust and cust.id then
+                            sendAction("assign", { desk = "auto", id = cust.id })
+                            sendAction("serveQueued", { id = cust.id })
+                            break
+                        end
                     end
                 end
             end
@@ -1442,7 +1544,45 @@ task.spawn(function()
                 end
             end
 
-            -- Auto Clean Trash & Auto Repair in Lot
+            -- Auto Byte Craft
+            if S_FLAGS.autoByteCraft and snap.byte and snap.byte.offers then
+                if snap.byte.ready then
+                    sendAction("byteClaim", {})
+                elseif not snap.byte.crafting then
+                    for slotIdx, offer in ipairs(snap.byte.offers) do
+                        if offer and not offer.crafted and (snap.money or 0) >= (offer.fee or 0) then
+                            local hasMats = true
+                            for reqId, reqQty in pairs(offer.needs or {}) do
+                                if (snap.inventory and snap.inventory[reqId] or 0) < reqQty then
+                                    hasMats = false
+                                    break
+                                end
+                            end
+                            if hasMats then
+                                sendAction("byteCraft", { slot = slotIdx, id = offer.id })
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Smart Progression Autopilot (non-blocking; never stalled by world walking)
+            if S_FLAGS.smartEnabled then
+                pcall(runSmartStep, false)
+            end
+        end
+
+        clampWindow(false)
+        task.wait(0.35)
+    end
+end)
+
+-- Dedicated World-Walking Worker (Clean, Repair, Cook/Deliver, Town Cards/Gifts/Quests/Rare Buy)
+task.spawn(function()
+    while isAlive() do
+        local snap = getSnap()
+        if snap then
             local lot = getLotModel()
             if lot then
                 local objs = lot:FindFirstChild("Objects")
@@ -1464,16 +1604,12 @@ task.spawn(function()
                     end
                 end
 
-                -- Auto Cook & Deliver Orders
+                -- Auto Cook & Deliver Orders (uses snap.holding)
                 if S_FLAGS.autoCookDeliver and snap.orders and #snap.orders > 0 then
                     local ord = snap.orders[1]
                     local foodDef = ord and Content.FOODS[ord.food]
                     if foodDef then
-                        -- Check if already holding food or food ready on appliance, else cook
-                        local char = LocalPlayer.Character
-                        local holdingTool = char and char:FindFirstChildOfClass("Tool")
-                        if not holdingTool then
-                            -- Look for Pick ("Ambil") or Cook ("Buat") prompt on Lot Objects
+                        if not snap.holding then
                             local targetPrompt = nil
                             if objs then
                                 for _, o in ipairs(objs:GetChildren()) do
@@ -1493,7 +1629,6 @@ task.spawn(function()
                                 triggerPrompt(targetPrompt, true)
                             end
                         else
-                            -- Deliver to customer in Lot.People
                             local people = lot:FindFirstChild("People")
                             if people then
                                 for _, npc in ipairs(people:GetChildren()) do
@@ -1503,29 +1638,6 @@ task.spawn(function()
                                         break
                                     end
                                 end
-                            end
-                        end
-                    end
-                end
-            end
-
-            -- Auto Byte Craft
-            if S_FLAGS.autoByteCraft and snap.byte and snap.byte.offers then
-                if snap.byte.ready then
-                    sendAction("byteClaim", {})
-                elseif not snap.byte.crafting then
-                    for slotIdx, offer in ipairs(snap.byte.offers) do
-                        if offer and not offer.crafted and (snap.money or 0) >= (offer.fee or 0) then
-                            local hasMats = true
-                            for reqId, reqQty in pairs(offer.needs or {}) do
-                                if (snap.inventory and snap.inventory[reqId] or 0) < reqQty then
-                                    hasMats = false
-                                    break
-                                end
-                            end
-                            if hasMats then
-                                sendAction("byteCraft", { slot = slotIdx, id = offer.id })
-                                break
                             end
                         end
                     end
@@ -1579,7 +1691,6 @@ task.spawn(function()
                             task.wait(0.35)
                         end
                     elseif active.type == "fetch" then
-                        -- Look up warung for item
                         for wId, wData in pairs(LifeData.WARUNGS or {}) do
                             for _, wItem in ipairs(wData.items or {}) do
                                 if wItem.id == active.item then
@@ -1634,14 +1745,9 @@ task.spawn(function()
                     end
                 end
             end
-
-            -- Smart Progression Autopilot
-            if S_FLAGS.smartEnabled then
-                pcall(runSmartStep, false)
-            end
         end
 
-        task.wait(0.35)
+        task.wait(0.4)
     end
 end)
 
