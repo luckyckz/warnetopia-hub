@@ -174,6 +174,10 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
 
     local char, hrp, hum = getCharacterParts()
     if not char or not hrp or not hum then return false end
+    if hum.SeatPart then
+        hum.Sit = false
+        task.wait(0.1)
+    end
     if (hrp.Position - targetPos).Magnitude <= stopDist then
         return true
     end
@@ -311,11 +315,17 @@ end
 -- Placement view & failure blacklists
 local blockedBuyUntil = {}
 local blockedPoseUntil = {}
+local blockedSpots = {}
+local placeFailCount = {}
 local noPoseUntil = {}
 local recentBuyAt = {}
+local recentBuyByKind = {}
+local lastLayoutSig = ""
 local lastBuyAttemptId = nil
 local lastBuyAttemptAt = 0
 local lastPlaceKey = nil
+local lastPlaceItemId = nil
+local lastPlacePose = nil
 local lastPlaceAt = 0
 
 local function poseKey(itemId, pose)
@@ -323,14 +333,58 @@ local function poseKey(itemId, pose)
     return string.format("%s:%.2f:%.2f:%.2f:%s", tostring(itemId), tonumber(pose.x) or 0, tonumber(pose.z) or 0, tonumber(pose.r) or 0, tostring(pose.p or ""))
 end
 
+local function isSpotBlocked(x, z, f)
+    local now = os.clock()
+    for i = #blockedSpots, 1, -1 do
+        local sp = blockedSpots[i]
+        if now >= sp.untilAt then
+            table.remove(blockedSpots, i)
+        elseif sp.f == (f or 1) then
+            local dx = x - sp.x
+            local dz = z - sp.z
+            if (dx * dx + dz * dz) <= 1.56 then -- 1.25 grid radius
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function recordPlaceFailure()
+    if lastPlaceKey and (os.clock() - lastPlaceAt < 2.5) then
+        blockedPoseUntil[lastPlaceKey] = os.clock() + 180
+        if lastPlacePose and lastPlacePose.x and lastPlacePose.z then
+            table.insert(blockedSpots, {
+                x = lastPlacePose.x,
+                z = lastPlacePose.z,
+                f = lastPlacePose.f or 1,
+                untilAt = os.clock() + 180,
+            })
+        end
+        if lastPlaceItemId then
+            placeFailCount[lastPlaceItemId] = (placeFailCount[lastPlaceItemId] or 0) + 1
+            if placeFailCount[lastPlaceItemId] >= 3 then
+                noPoseUntil[lastPlaceItemId] = os.clock() + 60
+                placeFailCount[lastPlaceItemId] = 0
+            end
+        end
+    end
+end
+
 local function markBuyAttempt(id)
     lastBuyAttemptId = id
     lastBuyAttemptAt = os.clock()
     recentBuyAt[id] = os.clock()
+    local item = Catalog.BY_ID[id]
+    if item and item.kind then
+        recentBuyByKind[item.kind] = os.clock()
+    end
 end
 
 local function markPlaceAttempt(id, pose)
     lastPlaceKey = poseKey(id, pose)
+    lastPlaceItemId = id
+    lastPlacePose = pose
     lastPlaceAt = os.clock()
 end
 
@@ -339,15 +393,15 @@ trackConn(Remotes:WaitForChild("Toast").OnClientEvent, function(data)
         if lastBuyAttemptId and (os.clock() - lastBuyAttemptAt < 2.5) then
             blockedBuyUntil[lastBuyAttemptId] = os.clock() + 45
         end
-        if lastPlaceKey and (os.clock() - lastPlaceAt < 2.5) then
-            blockedPoseUntil[lastPlaceKey] = os.clock() + 120
-        end
+        recordPlaceFailure()
     end
 end)
 
 trackConn(Remotes:WaitForChild("PlaceResult").OnClientEvent, function(res)
-    if type(res) == "table" and res.ok == false and lastPlaceKey and (os.clock() - lastPlaceAt < 2.5) then
-        blockedPoseUntil[lastPlaceKey] = os.clock() + 120
+    if type(res) == "table" and res.ok == false then
+        recordPlaceFailure()
+    elseif type(res) == "table" and res.ok == true and lastPlaceItemId then
+        placeFailCount[lastPlaceItemId] = 0
     end
 end)
 
@@ -381,8 +435,15 @@ end
 local function findPoseForItem(itemId, view)
     local item = Catalog.BY_ID[itemId]
     if not item or not view then return nil end
-    if noPoseUntil[itemId] and os.clock() < noPoseUntil[itemId] then
-        return nil
+
+    -- Clear stale pose caches whenever room count or placed object count changes
+    local objCount = 0
+    for _ in pairs(view.objects) do objCount += 1 end
+    local snap = getSnap()
+    local sig = tostring(#((snap and snap.zones) or {})) .. ":" .. tostring(objCount)
+    if sig ~= lastLayoutSig then
+        lastLayoutSig = sig
+        table.clear(noPoseUntil)
     end
 
     if item.place == "socket" or item.kind == "seat" then
@@ -395,6 +456,10 @@ local function findPoseForItem(itemId, view)
                 end
             end
         end
+        return nil
+    end
+
+    if noPoseUntil[itemId] and os.clock() < noPoseUntil[itemId] then
         return nil
     end
 
@@ -418,24 +483,39 @@ local function findPoseForItem(itemId, view)
 
     local rots = { math.pi / 2, -math.pi / 2, 0, math.pi }
     local checks = 0
-    for _, zId in ipairs((getSnap() and getSnap().zones) or { "A" }) do
+    local sampleChair = Catalog.BY_ID.chair_plastic
+    for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
-            for x = z.x0 + 0.5, z.x1 - 0.5, 0.5 do
-                for zc = z.z0 + 0.5, z.z1 - 0.5, 0.5 do
-                    for _, r in ipairs(rots) do
-                        local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
-                        local k = poseKey(itemId, candPose)
-                        if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
-                            checks += 1
-                            if checks % 40 == 0 then
-                                task.wait()
-                                if not isAlive() then return nil end
-                            end
-                            local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
-                            if ok then
-                                return candPose
+            -- Scan from back wall toward front so items hug walls & leave entrance aisle clear
+            for zc = z.z1 - 0.5, z.z0 + 0.5, -0.5 do
+                for x = z.x1 - 0.5, z.x0 + 0.5, -0.5 do
+                    -- Extra entrance-lane buffer on Floor 1 to prevent errPath ("Jalur pelanggan akan tertutup!")
+                    local nearLane = (f == 1 and x < 2.85 and zc < 5.65)
+                    if not nearLane and not isSpotBlocked(x, zc, f) then
+                        for _, r in ipairs(rots) do
+                            local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
+                            local k = poseKey(itemId, candPose)
+                            if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
+                                checks += 1
+                                if checks % 40 == 0 then
+                                    task.wait()
+                                    if not isAlive() then return nil end
+                                end
+                                local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
+                                if ok then
+                                    if item.kind == "desk" and sampleChair then
+                                        local fakeDesk = { id = itemId, x = x, z = zc, r = r, f = f, uid = "__cand__" }
+                                        local seatOk = PlaceLogic.socket(sampleChair, fakeDesk, view)
+                                        if not (seatOk and seatOk.ok) then
+                                            ok = false
+                                        end
+                                    end
+                                    if ok then
+                                        return candPose
+                                    end
+                                end
                             end
                         end
                     end
@@ -443,7 +523,7 @@ local function findPoseForItem(itemId, view)
             end
         end
     end
-    noPoseUntil[itemId] = os.clock() + 5
+    noPoseUntil[itemId] = os.clock() + 10
     return nil
 end
 
@@ -562,7 +642,7 @@ local S_FLAGS = {
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 local window = Rayfield:CreateWindow({
     name = "Warnetopia Hub",
-    subtitle = "v2.2 • Kaitun, Auto-Fix Complaints & Logs",
+    subtitle = "v3.0 • Full WarnetOS, Kaitun & Smart ROI",
     sidebarLayout = true,
     configuration = {
         autoSave = true,
@@ -639,9 +719,9 @@ task.defer(function()
 end)
 
 -- =========================================================
--- TAB 1: OVERVIEW & KAITUN
+-- TAB 1: BERANDA & KAITUN
 -- =========================================================
-local tabHome = window:CreateTab({ name = "Overview" })
+local tabHome = window:CreateTab({ name = "Beranda" })
 
 local statsRow1 = tabHome:CreateGroup({ direction = "Horizontal" })
 local statMoney = statsRow1:CreateStat({ name = "Cash", prefix = "Rp ", value = 0, compact = true })
@@ -740,9 +820,9 @@ utilRow:CreateButton({
 })
 
 -- =========================================================
--- TAB 2: SMART PROGRESSION (PROFIT-SAFE)
+-- TAB 2: SMART AUTO (PROFIT-SAFE)
 -- =========================================================
-local tabSmart = window:CreateTab({ name = "Smart Progression" })
+local tabSmart = window:CreateTab({ name = "Smart Auto" })
 
 local smartLogText = tabSmart:CreateText({
     name = "Smart Engine Decision",
@@ -904,7 +984,10 @@ local function runSmartStep(force)
     local function saving(label, needCost)
         lastSmartAction = os.clock()
         pcall(function()
-            smartLogText:Set(string.format("Saving for: %s (%s / %s)", label, fmtMoney(spendable), fmtMoney(needCost)))
+            smartLogText:Set(string.format(
+                "Saving for: %s (%s / %s spendable | Cash %s - Reserve %s)",
+                label, fmtMoney(spendable), fmtMoney(needCost), fmtMoney(money), fmtMoney(reserve)
+            ))
         end)
         return finish(false)
     end
@@ -991,13 +1074,31 @@ local function runSmartStep(force)
         end
     end
 
-    -- 1b. Sell leftover obsolete/unused common parts if enabled (clears bag & recovers cash)
+    -- Track which part kinds are currently needed by incomplete desks
+    local missingDeskKinds = {}
+    for _, rec in pairs(view.objects) do
+        local def = Catalog.BY_ID[rec.id]
+        if def and def.kind == "desk" and not view.busy[rec.uid] then
+            local mode = PlaceLogic.stationMode(rec, view)
+            local neededKinds = (mode == "console" or def.consoleOnly)
+                and { "unit_console", "display", "seat" }
+                or { "unit_pc", "display", "keyboard", "mouse", "seat" }
+            for _, nk in ipairs(neededKinds) do
+                local sockName = Catalog.SOCKET_OF_KIND[nk]
+                if sockName and not PlaceLogic.childOf(rec, sockName, view) then
+                    missingDeskKinds[nk] = true
+                end
+            end
+        end
+    end
+
+    -- 1b. Sell leftover obsolete/unused common parts if enabled (never sell a kind still needed by an incomplete desk)
     if S_FLAGS.smartSellJunk and snap.inventory then
         for itemId, qty in pairs(snap.inventory) do
             if qty > 0 then
                 local item = Catalog.BY_ID[itemId]
                 local recent = recentBuyAt[itemId] and (os.clock() - recentBuyAt[itemId] < 6)
-                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) and not recent then
+                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) and not recent and not missingDeskKinds[item.kind] then
                     return act("Sell unused bag item: " .. item.name .. " x" .. qty, function()
                         sendAction("sellBag", { id = itemId, qty = qty })
                     end)
@@ -1006,8 +1107,15 @@ local function runSmartStep(force)
         end
     end
 
-    -- 2. Complete any incomplete stations immediately (pick BEST unlocked affordable, or fallback to starter)
+    -- 2. Complete any incomplete stations immediately (skip if already in bag/recently bought; hold cash if short)
     if S_FLAGS.smartComplete then
+        local bagHasKind = {}
+        for invId, qty in pairs(snap.inventory or {}) do
+            if qty > 0 then
+                local it = Catalog.BY_ID[invId]
+                if it and it.kind then bagHasKind[it.kind] = true end
+            end
+        end
         for _, rec in pairs(view.objects) do
             local def = Catalog.BY_ID[rec.id]
             if def and def.kind == "desk" and not view.busy[rec.uid] then
@@ -1018,16 +1126,26 @@ local function runSmartStep(force)
                 for _, nk in ipairs(neededKinds) do
                     local sockName = Catalog.SOCKET_OF_KIND[nk]
                     if sockName and not PlaceLogic.childOf(rec, sockName, view) then
-                        local candidates = getUnlockedByKind(nk, level, snap)
-                        for _, cand in ipairs(candidates) do
-                            local okSocket = PlaceLogic.socket(cand, rec, view)
-                            if okSocket and okSocket.ok then
-                                if spendable >= cand.price then
-                                    return act("Complete Desk: buy " .. cand.name, function()
-                                        markBuyAttempt(cand.id)
-                                        sendAction("buy", { id = cand.id })
-                                    end)
+                        local recentKind = recentBuyByKind[nk] and (os.clock() - recentBuyByKind[nk] < 3.5)
+                        if not bagHasKind[nk] and not recentKind then
+                            local candidates = getUnlockedByKind(nk, level, snap)
+                            local cheapestValid = nil
+                            for _, cand in ipairs(candidates) do
+                                local okSocket = PlaceLogic.socket(cand, rec, view)
+                                if okSocket and okSocket.ok then
+                                    if not cheapestValid or cand.price < cheapestValid.price then
+                                        cheapestValid = cand
+                                    end
+                                    if spendable >= cand.price then
+                                        return act("Complete Desk: buy " .. cand.name, function()
+                                            markBuyAttempt(cand.id)
+                                            sendAction("buy", { id = cand.id })
+                                        end)
+                                    end
                                 end
+                            end
+                            if cheapestValid then
+                                return saving("Complete Desk (" .. cheapestValid.name .. ")", cheapestValid.price)
                             end
                         end
                     end
@@ -1174,8 +1292,10 @@ local function runSmartStep(force)
         end
     end
 
-    -- 7. GOAL: Expand New Stations (Auto Perbesar) up to Internet Cap
-    if S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap then
+    -- 7 & 8. GOAL: Expand New Stations vs Best-Tier Hardware Upgrades
+    -- At Lv 5+ with 5+ desks (or Max Stars / Auto Stars below target), upgrade low-tier rigs BEFORE spamming more 1★ desks.
+    local function tryExpandStation()
+        if not (S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap) then return nil end
         local desks = getUnlockedByKind("desk", level, snap)
         local chosenDesk = Catalog.BY_ID.desk_basic
         if S_FLAGS.smartMode == "Max Stars (4-5★)" then
@@ -1187,27 +1307,30 @@ local function runSmartStep(force)
             end
         end
         if chosenDesk then
-            -- Budget for desk + starter/mid setup so desk goes active right away
             local needTotal = chosenDesk.price + 245000
             if spendable >= needTotal then
-                return act("Expand Station: buy " .. chosenDesk.name, function()
-                    markBuyAttempt(chosenDesk.id)
-                    sendAction("buy", { id = chosenDesk.id })
-                end)
-            elseif S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" or deskCount < 7 then
-                return saving("New Station (" .. chosenDesk.name .. ")", needTotal)
+                return function()
+                    return act("Expand Station: buy " .. chosenDesk.name, function()
+                        markBuyAttempt(chosenDesk.id)
+                        sendAction("buy", { id = chosenDesk.id })
+                    end)
+                end
+            elseif S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" or deskCount < 5 then
+                return function()
+                    return saving("New Station (" .. chosenDesk.name .. ")", needTotal)
+                end
             end
         end
+        return nil
     end
 
-    -- 8. GOAL: Upgrade Stations to BEST Unlocked Tier (NEVER buy obsolete old tiers!)
-    if S_FLAGS.smartUpgrade then
-        -- Best-in-slot per kind at current player level
+    local function tryBestUpgrade()
+        if not S_FLAGS.smartUpgrade then return nil end
         local bestPerKind = {}
         local kindPriority = { unit_pc = 1, unit_console = 1, display = 2, seat = 3, keyboard = 4, mouse = 5 }
         for k, _ in pairs(kindPriority) do
             local list = getUnlockedByKind(k, level, snap)
-            bestPerKind[k] = list[1] -- STRICTLY highest unlocked tier!
+            bestPerKind[k] = list[1]
         end
 
         local bestGoal = nil
@@ -1217,12 +1340,10 @@ local function runSmartStep(force)
                 local prio = cur and kindPriority[cur.kind]
                 local topCand = cur and bestPerKind[cur.kind]
                 if prio and topCand and itemScore(topCand) > itemScore(cur) then
-                    -- Respect console vs pc desk compatibility
                     local desk = view.objects[rec.p]
                     local mode = desk and PlaceLogic.stationMode(desk, view)
                     local cand = topCand
                     if mode == "pc" and cand.tvOnly then
-                        -- Pick best non-tvOnly display
                         for _, alt in ipairs(getUnlockedByKind("display", level, snap)) do
                             if not alt.tvOnly then cand = alt break end
                         end
@@ -1230,7 +1351,6 @@ local function runSmartStep(force)
                         cand = nil
                     end
                     if cand and itemScore(cand) > itemScore(cur) then
-                        -- Pick cheapest BEST-IN-SLOT goal first (e.g. Mouse Gaming -> Keyboard RGB -> Monitor LED -> Chair Gaming -> PC Gaming RGB)
                         if not bestGoal
                             or cand.price < bestGoal.cand.price
                             or (cand.price == bestGoal.cand.price and itemScore(cur) < itemScore(bestGoal.cur)) then
@@ -1243,14 +1363,34 @@ local function runSmartStep(force)
 
         if bestGoal then
             if spendable >= bestGoal.cand.price then
-                return act("Best-Tier Upgrade: " .. bestGoal.cur.name .. " -> " .. bestGoal.cand.name, function()
-                    markBuyAttempt(bestGoal.cand.id)
-                    sendAction("buy", { id = bestGoal.cand.id })
-                end)
+                return function()
+                    return act("Best-Tier Upgrade: " .. bestGoal.cur.name .. " -> " .. bestGoal.cand.name, function()
+                        markBuyAttempt(bestGoal.cand.id)
+                        sendAction("buy", { id = bestGoal.cand.id })
+                    end)
+                end
             else
-                return saving("Best Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
+                return function()
+                    return saving("Best Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
+                end
             end
         end
+        return nil
+    end
+
+    local upgradeFirst = S_FLAGS.smartMode == "Max Stars (4-5★)"
+        or (S_FLAGS.smartMode ~= "Fast Expand (Desks & Rooms)" and deskCount >= 5 and (level >= 5 or ((S_FLAGS.autoStars or S_FLAGS.kaitunMode) and (snap.rep or 0) < S_FLAGS.targetStars)))
+
+    if upgradeFirst then
+        local up = tryBestUpgrade()
+        if up then return up() end
+        local ex = tryExpandStation()
+        if ex then return ex() end
+    else
+        local ex = tryExpandStation()
+        if ex then return ex() end
+        local up = tryBestUpgrade()
+        if up then return up() end
     end
 
     -- 9. GOAL: Profit & Star Facilities (snack_rack, stove, fridge, coffee_machine, vending, arcade)
@@ -1386,9 +1526,343 @@ bagBtnRow:CreateButton({
 })
 
 -- =========================================================
--- TAB 3: AUTO FARM, MISSIONS & STARS
+-- TAB 3: WARNETOS (SEMUA FITUR WARNETOS)
 -- =========================================================
-local tabFarm = window:CreateTab({ name = "Auto Farm & Quests" })
+local tabOS = window:CreateTab({ name = "WarnetOS" })
+
+-- 1. NetKita (Paket Internet)
+tabOS:CreateSection({ name = "NetKita (Paket Internet)" })
+local osNetText = tabOS:CreateText({ name = "Status NetKita", text = "Memuat paket internet..." })
+
+local netPlanOpts = {}
+local netLabelToId = {}
+for _, pl in ipairs(Content.INTERNET_PLANS or {}) do
+    local lbl = string.format("%s | %d Mbps | Cap %d PC | Pasang %s | Lv%d", pl.name or pl.id, pl.mbps or 0, pl.cap or 4, fmtMoney(pl.install or 0), pl.level or 1)
+    table.insert(netPlanOpts, lbl)
+    netLabelToId[lbl] = pl.id
+end
+local selectedNetId = netLabelToId[netPlanOpts[1]]
+if #netPlanOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Pilih Paket NetKita",
+        options = netPlanOpts,
+        value = netPlanOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedNetId = netLabelToId[sel] end,
+    })
+end
+local osNetRow = tabOS:CreateGroup({ direction = "Horizontal" })
+osNetRow:CreateButton({
+    name = "Pasang Paket Terpilih",
+    callback = function()
+        if selectedNetId then
+            sendAction("plan", { id = selectedNetId })
+            notify("NetKita", "Mengajukan pemasangan paket " .. tostring(selectedNetId))
+        end
+    end,
+})
+osNetRow:CreateButton({
+    name = "Upgrade Paket Berikutnya",
+    callback = function()
+        local snap = getSnap()
+        if not snap then return end
+        local cur = Content.PLAN_BY_ID[snap.internet]
+        local curCap = cur and cur.cap or 0
+        for _, pl in ipairs(Content.INTERNET_PLANS or {}) do
+            if (pl.cap or 0) > curCap and (snap.level or 1) >= (pl.level or 1) then
+                sendAction("plan", { id = pl.id })
+                notify("NetKita", "Upgrade ke " .. (pl.name or pl.id))
+                return
+            end
+        end
+        notify("NetKita", "Sudah di paket tertinggi untuk level saat ini.")
+    end,
+})
+
+-- 2. Lisensi Game
+tabOS:CreateSection({ name = "Lisensi Game" })
+local osGameText = tabOS:CreateText({ name = "Status Lisensi", text = "Memuat daftar lisensi game..." })
+
+local gameOpts = {}
+local gameLabelToId = {}
+do
+    local sortedGames = {}
+    for _, g in ipairs(Content.GAMES or {}) do table.insert(sortedGames, g) end
+    table.sort(sortedGames, function(a, b) return (a.price or 0) < (b.price or 0) end)
+    for _, g in ipairs(sortedGames) do
+        local lbl = string.format("%s [%s | T%d | Lv%d | %s]", g.name or g.id, tostring(g.platform or "pc"), g.minTier or 1, g.level or 1, fmtMoney(g.price or 0))
+        table.insert(gameOpts, lbl)
+        gameLabelToId[lbl] = g.id
+    end
+end
+local selectedGameId = gameLabelToId[gameOpts[1]]
+if #gameOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Pilih Lisensi Game",
+        options = gameOpts,
+        value = gameOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedGameId = gameLabelToId[sel] end,
+    })
+end
+local osGameRow = tabOS:CreateGroup({ direction = "Horizontal" })
+osGameRow:CreateButton({
+    name = "Beli Lisensi Terpilih",
+    callback = function()
+        if selectedGameId then
+            sendAction("license", { id = selectedGameId })
+            notify("Lisensi Game", "Membeli lisensi " .. tostring(selectedGameId))
+        end
+    end,
+})
+osGameRow:CreateButton({
+    name = "Beli Semua Terjangkau",
+    callback = function()
+        local snap = getSnap()
+        if not snap then return end
+        local owned = {}
+        for _, id in ipairs(snap.licenses or {}) do owned[id] = true end
+        local cash = snap.money or 0
+        local bought = 0
+        for _, g in ipairs(Content.GAMES or {}) do
+            if not owned[g.id] and (snap.level or 1) >= (g.level or 1) and cash >= (g.price or 0) then
+                sendAction("license", { id = g.id })
+                cash -= (g.price or 0)
+                bought += 1
+            end
+        end
+        notify("Lisensi Game", bought > 0 and ("Membeli " .. bought .. " lisensi game.") or "Tidak ada lisensi baru yang terjangkau.")
+    end,
+})
+
+-- 3. Karyawan (Staff)
+tabOS:CreateSection({ name = "Karyawan (Staff)" })
+local osStaffText = tabOS:CreateText({ name = "Status Karyawan", text = "Memuat data karyawan..." })
+
+local staffOpts = {}
+local staffLabelToId = {}
+for _, role in ipairs(Content.STAFF_ROLES or {}) do
+    local lbl = string.format("%s | Rekrut %s | Gaji %s/hari | Lv%d", role.name or role.id, fmtMoney(role.hireCost or 0), fmtMoney(role.salary or 0), role.level or 1)
+    table.insert(staffOpts, lbl)
+    staffLabelToId[lbl] = role.id
+end
+local selectedStaffRole = staffLabelToId[staffOpts[1]]
+if #staffOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Pilih Peran Karyawan",
+        options = staffOpts,
+        value = staffOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedStaffRole = staffLabelToId[sel] end,
+    })
+end
+local osStaffRow = tabOS:CreateGroup({ direction = "Horizontal" })
+osStaffRow:CreateButton({
+    name = "Rekrut Karyawan",
+    callback = function()
+        if selectedStaffRole then
+            sendAction("hire", { role = selectedStaffRole })
+            notify("Karyawan", "Merekrut " .. tostring(selectedStaffRole))
+        end
+    end,
+})
+osStaffRow:CreateButton({
+    name = "Pecat Semua",
+    callback = function()
+        local snap = getSnap()
+        if not snap or not snap.staff or #snap.staff == 0 then
+            notify("Karyawan", "Tidak ada karyawan aktif.")
+            return
+        end
+        for _, st in ipairs(snap.staff) do
+            sendAction("fire", { uid = st.uid })
+        end
+        notify("Karyawan", "Memecat " .. #snap.staff .. " karyawan.")
+    end,
+})
+
+-- 4. Ekspansi Ruangan (Zones)
+tabOS:CreateSection({ name = "Ekspansi Ruangan" })
+local osRoomText = tabOS:CreateText({ name = "Ruangan Dimiliki", text = "Memuat ruangan..." })
+
+local roomOpts = {}
+local roomLabelToId = {}
+for _, z in ipairs(Content.ZONES or {}) do
+    if (z.price or 0) > 0 then
+        local lbl = string.format("%s [%s | Lt%d | Lv%d | %s]", z.buyName or z.name or z.id, z.id, z.floor or 1, z.level or 1, fmtMoney(z.price or 0))
+        table.insert(roomOpts, lbl)
+        roomLabelToId[lbl] = z.id
+    end
+end
+local selectedRoomId = roomLabelToId[roomOpts[1]]
+if #roomOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Pilih Ruangan",
+        options = roomOpts,
+        value = roomOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedRoomId = roomLabelToId[sel] end,
+    })
+    tabOS:CreateButton({
+        name = "Beli Ruangan Terpilih",
+        callback = function()
+            if selectedRoomId then
+                sendAction("buyRoom", { zone = selectedRoomId })
+                notify("Ruangan", "Membeli ruangan " .. tostring(selectedRoomId))
+            end
+        end,
+    })
+end
+
+-- 5. Menu Kafe & Stok
+tabOS:CreateSection({ name = "Menu Kafe & Stok" })
+local osMenuText = tabOS:CreateText({ name = "Stok Kafe", text = "Memuat stok kafe..." })
+local osMenuRow = tabOS:CreateGroup({ direction = "Horizontal" })
+osMenuRow:CreateButton({
+    name = "Restock Menu Rendah",
+    callback = function()
+        local snap = getSnap()
+        if not snap then return end
+        local bought = 0
+        for _, m in ipairs(snap.menu or {}) do
+            if m.hasAppliance and (m.stock or 0) < S_FLAGS.restockThreshold then
+                for _, item in ipairs(Catalog.ITEMS) do
+                    if item.food == m.id and (snap.level or 1) >= (item.level or 1) then
+                        sendAction("buy", { id = item.id })
+                        bought += 1
+                        break
+                    end
+                end
+            end
+        end
+        notify("Menu Kafe", bought > 0 and ("Membeli stok untuk " .. bought .. " menu.") or "Semua stok aman.")
+    end,
+})
+osMenuRow:CreateButton({
+    name = "Reset Semua Harga ke Fair",
+    callback = function()
+        sendAction("priceFairAll", {})
+        notify("Billing", "Semua tarif PC & Konsol direset ke Harga Fair (100%).")
+    end,
+})
+
+-- 6. Renovasi & Branding
+tabOS:CreateSection({ name = "Renovasi & Branding" })
+tabOS:CreateInput({
+    name = "Ganti Nama Warnet",
+    placeholder = "Ketik nama warnet baru...",
+    forgetState = true,
+    callback = function(txt)
+        if type(txt) == "string" and #txt >= 2 then
+            sendAction("rename", { name = txt })
+            notify("Branding", "Nama warnet diubah ke: " .. txt)
+        end
+    end,
+})
+
+local floorOpts = {}
+local floorNameToId = {}
+for _, fl in ipairs(Content.FLOORS or {}) do
+    local lbl = fl.name .. " (" .. fmtMoney(fl.price) .. ")"
+    table.insert(floorOpts, lbl)
+    floorNameToId[lbl] = fl.id
+end
+local selectedFloorId = floorNameToId[floorOpts[1]]
+if #floorOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Gaya Lantai",
+        options = floorOpts,
+        value = floorOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedFloorId = floorNameToId[sel] end,
+    })
+    tabOS:CreateButton({
+        name = "Terapkan Lantai ke Semua Ruangan",
+        callback = function()
+            local snap = getSnap()
+            if not snap or not selectedFloorId then return end
+            for _, zId in ipairs(snap.zones or { "A" }) do
+                sendAction("paint", { what = "floor", zone = zId, value = selectedFloorId })
+            end
+            notify("Renovasi", "Lantai diterapkan ke semua ruangan.")
+        end,
+    })
+end
+
+local wallOpts = {}
+local wallNameToId = {}
+for _, wl in ipairs(Content.WALLS or {}) do
+    local lbl = (wl.name or wl.id) .. " (" .. fmtMoney(wl.price or 0) .. ")"
+    table.insert(wallOpts, lbl)
+    wallNameToId[lbl] = wl.id
+end
+local selectedWallId = wallNameToId[wallOpts[1]]
+if #wallOpts > 0 then
+    tabOS:CreateDropdown({
+        name = "Cat Dinding",
+        options = wallOpts,
+        value = wallOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedWallId = wallNameToId[sel] end,
+    })
+    tabOS:CreateButton({
+        name = "Terapkan Dinding ke Semua Ruangan",
+        callback = function()
+            local snap = getSnap()
+            if not snap or not selectedWallId then return end
+            for _, zId in ipairs(snap.zones or { "A" }) do
+                sendAction("paint", { what = "wall", zone = zId, value = selectedWallId })
+            end
+            notify("Renovasi", "Cat dinding diterapkan ke semua ruangan.")
+        end,
+    })
+end
+
+tabOS:CreateToggle({
+    name = "Auto Buka Lantai Rumah (Lv 35+)",
+    flag = "AutoHomeOpen",
+    value = false,
+    callback = function(v) S_FLAGS.autoHomeOpen = v end,
+})
+
+-- 7. Keuangan, Free Cash & Index
+tabOS:CreateSection({ name = "Keuangan, Free Cash & Index" })
+local osFinanceText = tabOS:CreateText({ name = "Laporan Keuangan Hari Ini", text = "Memuat laporan keuangan..." })
+local osUtilRow1 = tabOS:CreateGroup({ direction = "Horizontal" })
+osUtilRow1:CreateButton({
+    name = "Klaim Hadiah Grup",
+    callback = function()
+        sendAction("groupClaim", { status = "Joined" })
+        notify("Free Cash", "Mengajukan klaim hadiah grup.")
+    end,
+})
+osUtilRow1:CreateButton({
+    name = "Klaim Offline",
+    callback = function()
+        sendAction("offlineClaim", {})
+        notify("Free Cash", "Mengajukan klaim pendapatan offline.")
+    end,
+})
+local osUtilRow2 = tabOS:CreateGroup({ direction = "Horizontal" })
+osUtilRow2:CreateButton({
+    name = "Bersihkan Badge Index",
+    callback = function()
+        sendAction("indexSeen", {})
+        notify("Index", "Semua badge index ditandai sudah dilihat.")
+    end,
+})
+osUtilRow2:CreateButton({
+    name = "Simpan Server",
+    callback = function()
+        sendAction("saveNow", {})
+        notify("WarnetOS", "Data warnet disimpan ke server.")
+    end,
+})
+
+-- =========================================================
+-- TAB 4: AUTO FARM, MISSIONS & STARS
+-- =========================================================
+local tabFarm = window:CreateTab({ name = "Auto Farm" })
 
 tabFarm:CreateSection({ name = "Customer Priority & Filter (Jam Main)" })
 tabFarm:CreateToggle({
@@ -1484,9 +1958,9 @@ tabFarm:CreateToggle({ name = "Auto Collect Rare Cards", flag = "AutoCards", val
 tabFarm:CreateToggle({ name = "Auto Collect Town Gifts", flag = "AutoGifts", value = false, callback = function(v) S_FLAGS.autoGifts = v if not v then stopWalking() end end })
 
 -- =========================================================
--- TAB 4: SHOP, TOWN & BYTE
+-- TAB 5: TOKO, KOTA & BYTE
 -- =========================================================
-local tabTown = window:CreateTab({ name = "Shop & Town" })
+local tabTown = window:CreateTab({ name = "Toko & Kota" })
 
 local catalogOptions = {}
 local optionToId = {}
@@ -1697,55 +2171,6 @@ tabTown:CreateButton({
     end,
 })
 
-tabTown:CreateSection({ name = "Renovation & Branding" })
-tabTown:CreateInput({
-    name = "Rename Warnet",
-    placeholder = "Enter new warnet name...",
-    forgetState = true,
-    callback = function(txt)
-        if type(txt) == "string" and #txt >= 2 then
-            sendAction("rename", { name = txt })
-            notify("Renamed", "Sent rename: " .. txt)
-        end
-    end,
-})
-
-local floorOpts = {}
-local floorNameToId = {}
-for _, fl in ipairs(Content.FLOORS or {}) do
-    local lbl = fl.name .. " (" .. fmtMoney(fl.price) .. ")"
-    table.insert(floorOpts, lbl)
-    floorNameToId[lbl] = fl.id
-end
-local selectedFloorId = floorNameToId[floorOpts[1]]
-if #floorOpts > 0 then
-    tabTown:CreateDropdown({
-        name = "Floor Style (Zone A)",
-        options = floorOpts,
-        value = floorOpts[1],
-        forgetState = true,
-        callback = function(sel) selectedFloorId = floorNameToId[sel] end,
-    })
-    tabTown:CreateButton({
-        name = "Apply Floor To All Owned Zones",
-        callback = function()
-            local snap = getSnap()
-            if not snap or not selectedFloorId then return end
-            for _, zId in ipairs(snap.zones or { "A" }) do
-                sendAction("paint", { what = "floor", zone = zId, value = selectedFloorId })
-            end
-            notify("Renovation", "Applied floor to all owned zones.")
-        end,
-    })
-end
-
-tabTown:CreateToggle({
-    name = "Auto Open Home Floor (Lv 35+)",
-    flag = "AutoHomeOpen",
-    value = false,
-    callback = function(v) S_FLAGS.autoHomeOpen = v end,
-})
-
 tabTown:CreateSection({ name = "Professor Byte (Mahakarya)" })
 
 local byteStatusText = tabTown:CreateText({ name = "Byte Status", text = "Checking..." })
@@ -1760,9 +2185,9 @@ tabTown:CreateToggle({
 })
 
 -- =========================================================
--- TAB 5: PERFORMANCE, ESP & MISC
+-- TAB 6: PERFORMA, ESP & MISC
 -- =========================================================
-local tabPerf = window:CreateTab({ name = "Performance & Misc" })
+local tabPerf = window:CreateTab({ name = "Performa & ESP" })
 
 tabPerf:CreateSection({ name = "Performance Optimization (Potato / AFK)" })
 
@@ -2002,52 +2427,70 @@ local function handleComplaintToast(txt)
             end
         end
 
-        -- 3. Hot room (No AC)
+        -- 3. Hot room (No AC) — guard against duplicate AC purchases
         if string.find(low, "panas", 1, true) then
+            local hasAc = (snap.inventory and (snap.inventory.ac_unit or 0) > 0)
+            local lotM = getLotModel()
+            if not hasAc and lotM and lotM:FindFirstChild("Objects") then
+                for _, o in ipairs(lotM.Objects:GetChildren()) do
+                    if o.Name == "ac_unit" then hasAc = true break end
+                end
+            end
+            local recentAc = recentBuyAt.ac_unit and (os.clock() - recentBuyAt.ac_unit < 10)
             local ac = Catalog.BY_ID.ac_unit
-            if ac and (snap.level or 1) >= (ac.level or 3) and (snap.money or 0) >= ac.price then
+            if hasAc or recentAc then
+                logComplaint("  -> [INFO] AC already owned/pending placement.")
+            elseif ac and (snap.level or 1) >= (ac.level or 3) and ((snap.money or 0) - effectiveReserve(snap)) >= ac.price then
                 markBuyAttempt("ac_unit")
                 sendAction("buy", { id = "ac_unit" })
                 logComplaint("  -> [FIX] Bought AC 1 PK (auto-placing from bag).")
             else
-                logComplaint("  -> [INFO] Saving for AC 1 PK (" .. fmtMoney(snap.money or 0) .. " / " .. fmtMoney(ac and ac.price or 1200000) .. ").")
+                logComplaint("  -> [INFO] Saving for AC 1 PK (" .. fmtMoney(math.max(0, (snap.money or 0) - effectiveReserve(snap))) .. " / " .. fmtMoney(ac and ac.price or 1200000) .. " spendable).")
             end
         end
 
-        -- 4. Trash near desk
+        -- 4. Trash near desk (avoid movingLock contention with doLotMaintenance)
         if string.find(low, "sampah", 1, true) then
-            local lot = getLotModel()
-            local objs = lot and lot:FindFirstChild("Objects")
-            local cleaned = 0
-            if objs then
-                for _, o in ipairs(objs:GetChildren()) do
-                    if string.sub(o.Name, 1, 6) == "trash_" then
-                        local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
-                        if p and p.Enabled then
-                            triggerPrompt(p, true)
-                            cleaned += 1
+            if movingLock then
+                logComplaint("  -> [FIX] Queued trash cleanup (worker busy).")
+            else
+                local lot = getLotModel()
+                local objs = lot and lot:FindFirstChild("Objects")
+                local cleaned = 0
+                if objs then
+                    for _, o in ipairs(objs:GetChildren()) do
+                        if string.sub(o.Name, 1, 6) == "trash_" then
+                            local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if p and p.Enabled then
+                                triggerPrompt(p, true)
+                                cleaned += 1
+                            end
                         end
                     end
                 end
+                logComplaint("  -> [FIX] Cleaned " .. cleaned .. " trash item(s).")
             end
-            logComplaint("  -> [FIX] Cleaned " .. cleaned .. " trash item(s).")
         end
 
-        -- 5. Broken PC / Console
+        -- 5. Broken PC / Console (avoid movingLock contention with doLotMaintenance)
         if string.find(low, "rusak", 1, true) then
-            local lot = getLotModel()
-            local objs = lot and lot:FindFirstChild("Objects")
-            local repaired = 0
-            if objs then
-                for _, o in ipairs(objs:GetChildren()) do
-                    local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
-                    if p and p.Enabled and (string.find(p.ActionText or "", "Perbaiki", 1, true) or string.find(p.ObjectText or "", "Perbaiki", 1, true)) then
-                        triggerPrompt(p, true)
-                        repaired += 1
+            if movingLock then
+                logComplaint("  -> [FIX] Queued repair (worker busy).")
+            else
+                local lot = getLotModel()
+                local objs = lot and lot:FindFirstChild("Objects")
+                local repaired = 0
+                if objs then
+                    for _, o in ipairs(objs:GetChildren()) do
+                        local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p and p.Enabled and (string.find(p.ActionText or "", "Perbaiki", 1, true) or string.find(p.ObjectText or "", "Perbaiki", 1, true)) then
+                            triggerPrompt(p, true)
+                            repaired += 1
+                        end
                     end
                 end
+                logComplaint("  -> [FIX] Triggered repair on " .. repaired .. " station(s).")
             end
-            logComplaint("  -> [FIX] Triggered repair on " .. repaired .. " station(s).")
         end
 
         -- 6. Queue wait too long
@@ -2103,7 +2546,7 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v2.2",
+    name = "Warnetopia Hub v3.0",
     text = "Dibuat oleh: Aripaja\nUI Framework: Rayfield Gen2\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -2435,6 +2878,46 @@ task.spawn(function()
                     #(b.offers or {}),
                     b.crafting and tostring(b.crafting.id) or "None"
                 ))
+
+                -- Update WarnetOS live panels
+                osNetText:Set(string.format(
+                    "Paket Aktif: %s (%d Mbps | Kapasitas %d PC | Aktif %d PC)",
+                    planName,
+                    curP and (curP.mbps or 0) or 0,
+                    curP and (curP.cap or 4) or 4,
+                    snap.busyPc or 0
+                ))
+                osGameText:Set(string.format(
+                    "Lisensi Dimiliki: %d / %d Game",
+                    #(snap.licenses or {}),
+                    #(Content.GAMES or {})
+                ))
+                local staffNames = {}
+                for _, st in ipairs(snap.staff or {}) do
+                    table.insert(staffNames, (st.name or "?") .. " (" .. (st.role or "?") .. ")")
+                end
+                osStaffText:Set(string.format(
+                    "Aktif: %d karyawan | Gaji: %s/hari\n%s",
+                    #(snap.staff or {}),
+                    fmtMoney(snap.bills and snap.bills.salaries or 0),
+                    #staffNames > 0 and table.concat(staffNames, ", ") or "Belum ada karyawan."
+                ))
+                osRoomText:Set("Ruangan Aktif: " .. table.concat(snap.zones or { "A" }, ", "))
+                local menuParts = {}
+                for _, m in ipairs(snap.menu or {}) do
+                    if m.hasAppliance then
+                        table.insert(menuParts, (m.name or m.id) .. ": " .. tostring(m.stock or 0))
+                    end
+                end
+                osMenuText:Set(#menuParts > 0 and table.concat(menuParts, " | ") or "Belum ada alat kafe terpasang.")
+                local inc = (snap.today and snap.today.income) or {}
+                local bl = snap.bills or {}
+                osFinanceText:Set(string.format(
+                    "Pemasukan: Billing %s | Kafe %s | Tip %s | Iklan %s\nTagihan/hari: Sewa %s | Listrik %s | Net %s | Gaji %s\nNet Hari Ini: %s%s",
+                    fmtMoney(inc.billing or 0), fmtMoney(inc.food or 0), fmtMoney(inc.tip or 0), fmtMoney(inc.ads or 0),
+                    fmtMoney(bl.rent or 0), fmtMoney(bl.power or 0), fmtMoney(bl.internet or 0), fmtMoney(bl.salaries or 0),
+                    net >= 0 and "+" or "", fmtMoney(net)
+                ))
             end)
 
             if (S_FLAGS.autoOfflineClaim or kOn) and snap.offline and (snap.offline.money or 0) > 0 then
@@ -2455,6 +2938,9 @@ task.spawn(function()
             -- Customer Priority, Min-Hours Rejection & VIP Seat Routing
             if (S_FLAGS.autoServeQueue or kOn) and snap.queue and #snap.queue > 0 then
                 local now = os.clock()
+                for cid, ts in pairs(recentHandledCust) do
+                    if now - ts > 30 then recentHandledCust[cid] = nil end
+                end
                 local eligible = {}
                 for _, cust in ipairs(snap.queue) do
                     if cust and cust.id and (not recentHandledCust[cust.id] or now - recentHandledCust[cust.id] > 2.0) then
@@ -2766,4 +3252,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v2", "Kaitun, Profit Guard, Stars & Performance ready!")
+notify("Warnetopia Hub v3.0", "Full WarnetOS, Kaitun, Smart ROI & Anti-Path-Spam ready!")
