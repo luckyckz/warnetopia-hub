@@ -441,7 +441,12 @@ local S_FLAGS = {
     autoDayContinue = true,
     autoOfflineClaim = true,
     autoServeQueue = false,
+    priorityHours = true,
+    minCustomerHours = 2,
+    rejectLowHours = false,
+    vipSeatRouting = true,
     autoFairPrice = false,
+    pricingMode = "Fair (100%)",
     autoClean = false,
     autoRepair = false,
     autoCookDeliver = false,
@@ -472,12 +477,15 @@ local S_FLAGS = {
     autoStars = false,
     targetStars = 4.2,
 
-    -- Town & Shops
+    -- Town, Buffs & Shops
     autoTownRare = false,
     autoCards = false,
     autoGifts = false,
     autoQuests = false,
     autoByteCraft = false,
+    autoWarungBuffs = false,
+    warungBuffChoice = "XP +30% (Nasi Rendang)",
+    autoHomeOpen = false,
 
     -- Performance & Visuals
     noTexture = false,
@@ -494,7 +502,7 @@ local S_FLAGS = {
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 local window = Rayfield:CreateWindow({
     name = "Warnetopia Hub",
-    subtitle = "v2.0 • Kaitun & Profit-Safe Autopilot",
+    subtitle = "v2.1 • Kaitun, VIP Queue & Smart Progression",
     sidebarLayout = true,
     configuration = {
         autoSave = true,
@@ -1269,15 +1277,91 @@ tabSmart:CreateButton({
     end,
 })
 
+tabSmart:CreateSection({ name = "Inventory & Bag Manager" })
+local bagBtnRow = tabSmart:CreateGroup({ direction = "Horizontal" })
+bagBtnRow:CreateButton({
+    name = "Sell Common Bag Items",
+    callback = function()
+        local snap = getSnap()
+        if not snap or not snap.inventory then return end
+        local sold = 0
+        for itemId, qty in pairs(snap.inventory) do
+            if qty > 0 then
+                local item = Catalog.BY_ID[itemId]
+                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) then
+                    sendAction("sellBag", { id = itemId, qty = qty })
+                    sold += qty
+                end
+            end
+        end
+        notify("Bag Manager", sold > 0 and ("Sold " .. sold .. " common items.") or "No common bag items to sell.")
+    end,
+})
+bagBtnRow:CreateButton({
+    name = "Clear Index Badges",
+    callback = function()
+        sendAction("indexSeen", {})
+        notify("Index", "Marked index entries seen.")
+    end,
+})
+
 -- =========================================================
 -- TAB 3: AUTO FARM, MISSIONS & STARS
 -- =========================================================
 local tabFarm = window:CreateTab({ name = "Auto Farm & Quests" })
 
+tabFarm:CreateSection({ name = "Customer Priority & Filter (Jam Main)" })
+tabFarm:CreateToggle({
+    name = "Auto Serve & Assign Queue",
+    description = "Seats queued customers automatically.",
+    flag = "AutoServeQueue",
+    value = false,
+    callback = function(v) S_FLAGS.autoServeQueue = v end,
+})
+tabFarm:CreateToggle({
+    name = "Priority Longest Hours First",
+    description = "Sorts queue so customers ordering the most hours get seated first.",
+    flag = "PriorityHours",
+    value = true,
+    callback = function(v) S_FLAGS.priorityHours = v end,
+})
+tabFarm:CreateSlider({
+    name = "Min Customer Hours",
+    description = "Minimum hours required when Auto Reject Below Min Hours is ON.",
+    range = { 1, 8 },
+    increment = 1,
+    value = 2,
+    suffix = " jam",
+    flag = "MinCustomerHours",
+    callback = function(v) S_FLAGS.minCustomerHours = v end,
+})
+tabFarm:CreateToggle({
+    name = "Auto Reject Below Min Hours",
+    description = "Rejects customers requesting fewer hours than Min Customer Hours.",
+    flag = "RejectLowHours",
+    value = false,
+    callback = function(v) S_FLAGS.rejectLowHours = v end,
+})
+tabFarm:CreateToggle({
+    name = "VIP Seat Routing (Longest -> Best Star Desk)",
+    description = "Assigns longest-hour customers directly to your highest-star free stations.",
+    flag = "VipSeatRouting",
+    value = true,
+    callback = function(v) S_FLAGS.vipSeatRouting = v end,
+})
+
+tabFarm:CreateSection({ name = "Dynamic Pricing" })
+tabFarm:CreateToggle({ name = "Auto Apply Pricing Strategy", flag = "AutoFairPrice", value = false, callback = function(v) S_FLAGS.autoFairPrice = v end })
+tabFarm:CreateDropdown({
+    name = "Pricing Strategy",
+    options = { "Fair (100%)", "Profit (+10%)", "Max Profit (+20%)", "Rep Boost (-10%)" },
+    value = "Fair (100%)",
+    flag = "PricingMode",
+    callback = function(v) S_FLAGS.pricingMode = v end,
+})
+
 tabFarm:CreateSection({ name = "Warnet Operations" })
 tabFarm:CreateToggle({ name = "Auto Open Warnet", flag = "AutoOpen", value = false, callback = function(v) S_FLAGS.autoOpen = v end })
-tabFarm:CreateToggle({ name = "Auto Serve & Assign Queue", flag = "AutoServeQueue", value = false, callback = function(v) S_FLAGS.autoServeQueue = v end })
-tabFarm:CreateToggle({ name = "Auto Fair Pricing", flag = "AutoFairPrice", value = false, callback = function(v) S_FLAGS.autoFairPrice = v end })
 tabFarm:CreateToggle({ name = "Auto Clean Trash", flag = "AutoClean", value = false, callback = function(v) S_FLAGS.autoClean = v end })
 tabFarm:CreateToggle({ name = "Auto Repair Broken Stations", flag = "AutoRepair", value = false, callback = function(v) S_FLAGS.autoRepair = v end })
 tabFarm:CreateToggle({ name = "Auto Cook & Deliver Orders", flag = "AutoCookDeliver", value = false, callback = function(v) S_FLAGS.autoCookDeliver = v end })
@@ -1480,6 +1564,93 @@ tabTown:CreateButton({
     end,
 })
 
+tabTown:CreateSection({ name = "Auto Warung Buffs" })
+
+local WARUNG_BUFF_MAP = {
+    ["XP +30% (Nasi Rendang)"] = { warung = "padang", item = "nasi_rendang", buff = "smart", price = 25000 },
+    ["Speed +35% (Kopi Susu)"] = { warung = "kopi", item = "kopi_susu", buff = "fast", price = 8000 },
+    ["Repair +60% (Bakso Urat)"] = { warung = "bakso", item = "bakso", buff = "handy", price = 15000 },
+    ["Cook +60% (Es Jeruk)"] = { warung = "esteh", item = "es_jeruk", buff = "chef", price = 7000 },
+}
+
+tabTown:CreateToggle({
+    name = "Auto Eat Warung Buff",
+    description = "Walks to the selected warung and eats when the buff expires.",
+    flag = "AutoWarungBuffs",
+    value = false,
+    callback = function(v) S_FLAGS.autoWarungBuffs = v end,
+})
+tabTown:CreateDropdown({
+    name = "Preferred Warung Buff",
+    options = { "XP +30% (Nasi Rendang)", "Speed +35% (Kopi Susu)", "Repair +60% (Bakso Urat)", "Cook +60% (Es Jeruk)" },
+    value = "XP +30% (Nasi Rendang)",
+    flag = "WarungBuffChoice",
+    callback = function(v) S_FLAGS.warungBuffChoice = v end,
+})
+tabTown:CreateButton({
+    name = "Eat Selected Buff Now",
+    callback = function()
+        task.spawn(function()
+            local cfg = WARUNG_BUFF_MAP[S_FLAGS.warungBuffChoice]
+            if not cfg then return end
+            local wPos = getWarungPos(cfg.warung)
+            if wPos and safeWalkTo(wPos, 7, 30) then
+                sendAction("eat", { warung = cfg.warung, item = cfg.item })
+                notify("Warung Buff", "Ate " .. cfg.item .. "!")
+            end
+        end)
+    end,
+})
+
+tabTown:CreateSection({ name = "Renovation & Branding" })
+tabTown:CreateInput({
+    name = "Rename Warnet",
+    placeholder = "Enter new warnet name...",
+    forgetState = true,
+    callback = function(txt)
+        if type(txt) == "string" and #txt >= 2 then
+            sendAction("rename", { name = txt })
+            notify("Renamed", "Sent rename: " .. txt)
+        end
+    end,
+})
+
+local floorOpts = {}
+local floorNameToId = {}
+for _, fl in ipairs(Content.FLOORS or {}) do
+    local lbl = fl.name .. " (" .. fmtMoney(fl.price) .. ")"
+    table.insert(floorOpts, lbl)
+    floorNameToId[lbl] = fl.id
+end
+local selectedFloorId = floorNameToId[floorOpts[1]]
+if #floorOpts > 0 then
+    tabTown:CreateDropdown({
+        name = "Floor Style (Zone A)",
+        options = floorOpts,
+        value = floorOpts[1],
+        forgetState = true,
+        callback = function(sel) selectedFloorId = floorNameToId[sel] end,
+    })
+    tabTown:CreateButton({
+        name = "Apply Floor To All Owned Zones",
+        callback = function()
+            local snap = getSnap()
+            if not snap or not selectedFloorId then return end
+            for _, zId in ipairs(snap.zones or { "A" }) do
+                sendAction("paint", { what = "floor", zone = zId, value = selectedFloorId })
+            end
+            notify("Renovation", "Applied floor to all owned zones.")
+        end,
+    })
+end
+
+tabTown:CreateToggle({
+    name = "Auto Open Home Floor (Lv 35+)",
+    flag = "AutoHomeOpen",
+    value = false,
+    callback = function(v) S_FLAGS.autoHomeOpen = v end,
+})
+
 tabTown:CreateSection({ name = "Professor Byte (Mahakarya)" })
 
 local byteStatusText = tabTown:CreateText({ name = "Byte Status", text = "Checking..." })
@@ -1628,7 +1799,7 @@ hubBtnRow:CreateButton({ name = "Unload Hub", callback = function() fullCleanup(
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v2.0",
+    name = "Warnetopia Hub v2.1",
     text = "Dibuat oleh: Aripaja\nUI Framework: Rayfield Gen2\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -1821,7 +1992,70 @@ end)
 local lastFairCheck = 0
 local lastRestockCheck = 0
 local lastTownRareCheck = 0
+local lastBuffCheck = 0
 local missionVisitedStores = {}
+local sessionStartTime = os.clock()
+local sessionStartMoney = nil
+local hubServedCount = 0
+local hubRejectedCount = 0
+local recentHandledCust = {}
+
+local function getPricingMultiplier()
+    if S_FLAGS.pricingMode == "Profit (+10%)" then return 1.1
+    elseif S_FLAGS.pricingMode == "Max Profit (+20%)" then return 1.2
+    elseif S_FLAGS.pricingMode == "Rep Boost (-10%)" then return 0.9
+    end
+    return 1.0
+end
+
+local function applyPricingStrategy(snap)
+    local mul = getPricingMultiplier()
+    if math.abs(mul - 1.0) < 0.001 then
+        local needFair = false
+        for _, row in ipairs(snap.priceRows or {}) do
+            if row.price ~= row.fair then needFair = true break end
+        end
+        if needFair then
+            sendAction("priceFairAll", {})
+        end
+        return
+    end
+    for _, row in ipairs(snap.priceRows or {}) do
+        local target = math.clamp(math.round((row.fair * mul) / 500) * 500, GameConfig.PRICE_MIN or 1000, GameConfig.PRICE_MAX or 150000)
+        if row.price ~= target then
+            sendAction("priceSet", { kind = row.kind, star = row.star, value = target })
+        end
+    end
+end
+
+local function getSortedFreeDeskUids(snap)
+    local lot = getLotModel()
+    local objs = lot and lot:FindFirstChild("Objects")
+    local numToUid = {}
+    if objs then
+        for _, o in ipairs(objs:GetChildren()) do
+            local num = o:GetAttribute("Num")
+            local uid = o:GetAttribute("Uid")
+            if num and uid then numToUid[num] = uid end
+        end
+    end
+    local free = {}
+    for _, st in ipairs(snap.stations or {}) do
+        if st.complete and not st.broken and not st.busy then
+            table.insert(free, {
+                num = st.num,
+                uid = numToUid[st.num],
+                stars = st.stars or 1,
+                fair = st.fair or 0,
+            })
+        end
+    end
+    table.sort(free, function(a, b)
+        if a.stars ~= b.stars then return a.stars > b.stars end
+        return a.fair > b.fair
+    end)
+    return free
+end
 
 task.spawn(function()
     while isAlive() do
@@ -1831,6 +2065,10 @@ task.spawn(function()
             local bills = totalDailyBills(snap)
             local income = todayIncomeTotal(snap)
             local net = income - bills
+            if not sessionStartMoney then sessionStartMoney = snap.money or 0 end
+            local elapsedMin = math.max(0.1, (os.clock() - sessionStartTime) / 60)
+            local sessionDelta = (snap.money or 0) - sessionStartMoney
+            local perMin = math.floor(sessionDelta / elapsedMin)
 
             pcall(function()
                 statMoney:Set(snap.money or 0)
@@ -1870,7 +2108,7 @@ task.spawn(function()
                 local diagTxt = (#issues > 0) and table.concat(issues, ", ") or "Optimal"
 
                 statusText:Set(string.format(
-                    "Shop: %s | Plan: %s | Zones: %s\nQueue: %d | Orders: %d | Staff: %d (%s/d)\nRating Health: %s\nMission: %s",
+                    "Shop: %s | Plan: %s | Zones: %s\nQueue: %d | Orders: %d | Staff: %d (%s/d)\nHub: %d served / %d rejected | Rate: %s/m\nRating Health: %s | Mission: %s",
                     snap.open and "OPEN" or "CLOSED",
                     planName,
                     table.concat(snap.zones or { "A" }, ", "),
@@ -1878,6 +2116,9 @@ task.spawn(function()
                     #(snap.orders or {}),
                     #(snap.staff or {}),
                     fmtMoney(snap.bills and snap.bills.salaries or 0),
+                    hubServedCount,
+                    hubRejectedCount,
+                    fmtMoney(perMin),
                     diagTxt,
                     missionTxt
                 ))
@@ -1903,35 +2144,54 @@ task.spawn(function()
                 end
             end
 
+            if S_FLAGS.autoHomeOpen and GameConfig.homeTabOpen(snap.zones) and not snap.homeOpen then
+                sendAction("homeOpen", { open = true })
+            end
+
+            -- Customer Priority, Min-Hours Rejection & VIP Seat Routing
             if (S_FLAGS.autoServeQueue or kOn) and snap.queue and #snap.queue > 0 then
-                local freeCount = 0
-                for _, st in ipairs(snap.stations or {}) do
-                    if st.complete and not st.broken and not st.busy then
-                        freeCount += 1
+                local now = os.clock()
+                local eligible = {}
+                for _, cust in ipairs(snap.queue) do
+                    if cust and cust.id and (not recentHandledCust[cust.id] or now - recentHandledCust[cust.id] > 2.0) then
+                        local hrs = tonumber(cust.hours) or 1
+                        if S_FLAGS.rejectLowHours and hrs < S_FLAGS.minCustomerHours then
+                            recentHandledCust[cust.id] = now
+                            hubRejectedCount += 1
+                            sendAction("reject", { id = cust.id })
+                        else
+                            table.insert(eligible, cust)
+                        end
                     end
                 end
-                if freeCount > 0 then
-                    local assigned = 0
-                    for _, cust in ipairs(snap.queue) do
-                        if cust and cust.id then
+
+                if #eligible > 0 then
+                    if S_FLAGS.priorityHours then
+                        table.sort(eligible, function(a, b)
+                            local ha, hb = tonumber(a.hours) or 1, tonumber(b.hours) or 1
+                            if ha ~= hb then return ha > hb end
+                            return (tonumber(a.pat) or 1) < (tonumber(b.pat) or 1)
+                        end)
+                    end
+                    local freeDesks = getSortedFreeDeskUids(snap)
+                    for idx, cust in ipairs(eligible) do
+                        local slot = freeDesks[idx]
+                        if not slot then break end
+                        recentHandledCust[cust.id] = now
+                        hubServedCount += 1
+                        if S_FLAGS.vipSeatRouting and slot.uid then
+                            sendAction("assign", { id = cust.id, desk = slot.uid })
+                        else
                             sendAction("assign", { desk = "auto", id = cust.id })
                             sendAction("serveQueued", { id = cust.id })
-                            assigned += 1
-                            if assigned >= freeCount then break end
                         end
                     end
                 end
             end
 
             if (S_FLAGS.autoFairPrice or kOn) and os.clock() - lastFairCheck > 4 then
-                local needFair = false
-                for _, row in ipairs(snap.priceRows or {}) do
-                    if row.price ~= row.fair then needFair = true break end
-                end
-                if needFair then
-                    lastFairCheck = os.clock()
-                    sendAction("priceFairAll", {})
-                end
+                lastFairCheck = os.clock()
+                applyPricingStrategy(snap)
             end
 
             if (S_FLAGS.autoRestock or kOn) and os.clock() - lastRestockCheck > 3 then
@@ -2172,6 +2432,28 @@ task.spawn(function()
                     end
                 end
             end
+            if S_FLAGS.autoWarungBuffs and (os.clock() - lastBuffCheck > 10) then
+                lastBuffCheck = os.clock()
+                local cfg = WARUNG_BUFF_MAP[S_FLAGS.warungBuffChoice]
+                if cfg and (snap.money or 0) - effectiveReserve(snap) >= cfg.price then
+                    local hasBuff = false
+                    for _, b in ipairs((snap.life and snap.life.buffs) or {}) do
+                        if b.id == cfg.buff or b.buff == cfg.buff then
+                            hasBuff = true
+                            break
+                        end
+                    end
+                    if not hasBuff then
+                        local wPos = getWarungPos(cfg.warung)
+                        if wPos and safeWalkTo(wPos, 7, 30) then
+                            sendAction("eat", { warung = cfg.warung, item = cfg.item })
+                            notify("Auto Buff", "Ate " .. cfg.item .. " for " .. cfg.buff .. " buff!")
+                            task.wait(0.4)
+                        end
+                    end
+                end
+            end
+
             end -- closes `if not busyLot then`
         end
 
