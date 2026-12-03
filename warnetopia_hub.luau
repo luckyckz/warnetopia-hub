@@ -571,6 +571,7 @@ local window = Rayfield:CreateWindow({
 })
 
 onCleanup(function()
+    pcall(function() window:Save() end)
     pcall(function() window:Unload() end)
 end)
 
@@ -718,7 +719,14 @@ btnRow2:CreateButton({
 
 local utilRow = tabHome:CreateGroup({ direction = "Horizontal" })
 utilRow:CreateButton({
-    name = "Center UI Window",
+    name = "Save Config",
+    callback = function()
+        pcall(function() window:Save() end)
+        notify("Config Saved", "Saved current hub settings to WarnetopiaHub/config_v2.")
+    end,
+})
+utilRow:CreateButton({
+    name = "Center UI",
     callback = function() clampWindow(true) end,
 })
 utilRow:CreateButton({
