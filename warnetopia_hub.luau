@@ -1,5 +1,5 @@
 -- d:\Users\MODERN 14\Documents\GEMINI\warnetopia_hub.luau
--- Warnetopia Hub v4.0: Full WarnetOS, Smart ROI Engine, Anti-Stuck Watchdogs & Ops Mini-HUD
+-- Warnetopia Hub v5.0: Bespoke Studio UI, 4-Phase Early-to-Endgame Smart ROI & Aesthetic Placement
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -8,6 +8,8 @@ local Lighting = game:GetService("Lighting")
 local LogService = game:GetService("LogService")
 local VirtualUser = game:GetService("VirtualUser")
 local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
 
 local LocalPlayer = Players.LocalPlayer
 local Remotes = ReplicatedStorage:WaitForChild("Remotes")
@@ -486,58 +488,99 @@ local function findPoseForItem(itemId, view)
     if item.place == "wall" then
         for _, surf in ipairs(view.surfaces) do
             if view.owned[surf.zid] then
-                for c = surf.a + 0.4, surf.b - 0.4, 0.5 do
-                    local res = PlaceLogic.wall(item, surf, c, item.mountY or 1.6, view)
-                    if res and res.ok and res.pose then
-                        local k = poseKey(itemId, res.pose)
-                        if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
-                            return res.pose
+                -- Even 1.5-unit spacing along walls so AC & decor look neat, not jammed together
+                for _, step in ipairs({ 1.5, 0.75 }) do
+                    for c = surf.a + 0.6, surf.b - 0.6, step do
+                        local res = PlaceLogic.wall(item, surf, c, item.mountY or 1.6, view)
+                        if res and res.ok and res.pose then
+                            local k = poseKey(itemId, res.pose)
+                            if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
+                                return res.pose
+                            end
                         end
                     end
                 end
             end
         end
-        noPoseUntil[itemId] = os.clock() + 5
+        noPoseUntil[itemId] = os.clock() + 8
         return nil
     end
 
-    local rots = { math.pi / 2, -math.pi / 2, 0, math.pi }
-    local checks = 0
     local sampleChair = Catalog.BY_ID.chair_plastic
+    local checks = 0
+    local function tryCandidate(x, zc, r, f)
+        local nearLane = (f == 1 and x < 2.85 and zc < 5.65)
+        if nearLane or isSpotBlocked(x, zc, f) then return nil end
+        local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
+        local k = poseKey(itemId, candPose)
+        if blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k] then return nil end
+        checks += 1
+        if checks % 40 == 0 then
+            task.wait()
+            if not isAlive() then return nil end
+        end
+        local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
+        if ok and item.kind == "desk" and sampleChair then
+            local fakeDesk = { id = itemId, x = x, z = zc, r = r, f = f, uid = "__cand__" }
+            local seatOk = PlaceLogic.socket(sampleChair, fakeDesk, view)
+            if not (seatOk and seatOk.ok) then ok = false end
+        end
+        return ok and candPose or nil
+    end
+
+    -- PASS 1: Aesthetic Symmetric Layout (neat wall-aligned rows + clean center aisles)
     for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
-            -- Scan from back wall toward front so items hug walls & leave entrance aisle clear
+            if item.kind == "desk" then
+                -- 1a. Back wall row (uniform facing toward back wall, 1.75 spacing)
+                for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
+                    local p = tryCandidate(x, z.z1 - 0.75, 0, f)
+                    if p then return p end
+                end
+                -- 1b. Right wall column (facing right wall, 1.75 spacing)
+                for zc = z.z1 - 1.0, z.z0 + 1.0, -1.75 do
+                    local p = tryCandidate(z.x1 - 0.75, zc, -math.pi / 2, f)
+                    if p then return p end
+                end
+                -- 1c. Left wall column (facing left wall, 1.75 spacing)
+                for zc = z.z1 - 1.0, z.z0 + 1.0, -1.75 do
+                    local p = tryCandidate(z.x0 + 0.75, zc, math.pi / 2, f)
+                    if p then return p end
+                end
+                -- 1d. Neat interior rows with wide walking aisle between rows (spacing 2.75 in Z, 1.75 in X)
+                for zc = z.z1 - 3.5, z.z0 + 1.5, -2.75 do
+                    for x = z.x1 - 1.25, z.x0 + 1.25, -1.75 do
+                        local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc, math.pi, f)
+                        if p then return p end
+                    end
+                end
+            else
+                -- Appliances & facilities hug zone walls/corners neatly (never clutter center aisle)
+                for x = z.x1 - 0.75, z.x0 + 0.75, -1.25 do
+                    local p = tryCandidate(x, z.z1 - 0.65, 0, f) or tryCandidate(x, z.z0 + 0.65, math.pi, f)
+                    if p then return p end
+                end
+                for zc = z.z1 - 0.75, z.z0 + 0.75, -1.25 do
+                    local p = tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f) or tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f)
+                    if p then return p end
+                end
+            end
+        end
+    end
+
+    -- PASS 2: Fallback back-to-front grid scan only if all aesthetic row slots are filled
+    local rots = { 0, -math.pi / 2, math.pi / 2, math.pi }
+    for _, zId in ipairs((snap and snap.zones) or { "A" }) do
+        local z = Content.ZONE_BY_ID[zId]
+        if z and not z.outdoor then
+            local f = z.floor or 1
             for zc = z.z1 - 0.5, z.z0 + 0.5, -0.5 do
                 for x = z.x1 - 0.5, z.x0 + 0.5, -0.5 do
-                    -- Extra entrance-lane buffer on Floor 1 to prevent errPath ("Jalur pelanggan akan tertutup!")
-                    local nearLane = (f == 1 and x < 2.85 and zc < 5.65)
-                    if not nearLane and not isSpotBlocked(x, zc, f) then
-                        for _, r in ipairs(rots) do
-                            local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
-                            local k = poseKey(itemId, candPose)
-                            if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
-                                checks += 1
-                                if checks % 40 == 0 then
-                                    task.wait()
-                                    if not isAlive() then return nil end
-                                end
-                                local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
-                                if ok then
-                                    if item.kind == "desk" and sampleChair then
-                                        local fakeDesk = { id = itemId, x = x, z = zc, r = r, f = f, uid = "__cand__" }
-                                        local seatOk = PlaceLogic.socket(sampleChair, fakeDesk, view)
-                                        if not (seatOk and seatOk.ok) then
-                                            ok = false
-                                        end
-                                    end
-                                    if ok then
-                                        return candPose
-                                    end
-                                end
-                            end
-                        end
+                    for _, r in ipairs(rots) do
+                        local p = tryCandidate(x, zc, r, f)
+                        if p then return p end
                     end
                 end
             end
@@ -659,17 +702,1048 @@ local S_FLAGS = {
     antiAfk = true,
 }
 
--- Load Rayfield Gen2
-local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
-local window = Rayfield:CreateWindow({
+-- =========================================================
+-- WARNETOPIA STUDIO UI (v5.0 Bespoke Engine, Zero Rayfield)
+-- Palette: Deep Slate #0B0F14 / #131B26 + Deep Teal #0F766E / #14B8A6
+-- =========================================================
+local THEME = {
+    Bg = Color3.fromRGB(11, 15, 20),        -- #0B0F14
+    Sidebar = Color3.fromRGB(15, 21, 29),   -- #0F151D
+    Header = Color3.fromRGB(14, 19, 27),    -- #0E131B
+    Card = Color3.fromRGB(19, 27, 38),      -- #131B26
+    Control = Color3.fromRGB(24, 34, 48),   -- #182230
+    Hover = Color3.fromRGB(30, 43, 60),     -- #1E2B3C
+    Border = Color3.fromRGB(30, 41, 59),    -- #1E293B
+    Accent = Color3.fromRGB(15, 118, 110),  -- #0F766E (5.5:1 w/ white)
+    AccentHi = Color3.fromRGB(20, 184, 166),-- #14B8A6
+    Text = Color3.fromRGB(241, 245, 249),   -- #F1F5F9 (16.4:1)
+    Muted = Color3.fromRGB(148, 163, 184),  -- #94A3B8 (6.5:1)
+    Emerald = Color3.fromRGB(16, 185, 129), -- #10B981
+    Amber = Color3.fromRGB(245, 158, 11),   -- #F59E0B
+    Crimson = Color3.fromRGB(239, 68, 68),  -- #EF4444
+}
+
+local function tw(inst, props, dur)
+    pcall(function()
+        TweenService:Create(inst, TweenInfo.new(dur or 0.14, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props):Play()
+    end)
+end
+
+local function fmtCompact(v, prefix, suffix)
+    prefix = prefix or ""
+    suffix = suffix or ""
+    local n = tonumber(v)
+    if not n then return prefix .. tostring(v) .. suffix end
+    local absN = math.abs(n)
+    local sign = n < 0 and "-" or ""
+    if absN >= 1e9 then return string.format("%s%s%.2fB%s", sign, prefix, absN / 1e9, suffix)
+    elseif absN >= 1e6 then return string.format("%s%s%.2fM%s", sign, prefix, absN / 1e6, suffix)
+    elseif absN >= 1e4 then return string.format("%s%s%.1fK%s", sign, prefix, absN / 1e3, suffix)
+    elseif math.floor(n) == n then return sign .. prefix .. tostring(math.floor(absN)) .. suffix
+    else return string.format("%s%s%.1f%s", sign, prefix, absN, suffix)
+    end
+end
+
+local function createStudioWindow(opts)
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    local guiParent = (gethui and gethui()) or game:GetService("CoreGui")
+    local old = guiParent:FindFirstChild("WarnetopiaStudioUI")
+    if old then pcall(function() old:Destroy() end) end
+
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "WarnetopiaStudioUI"
+    sg.ResetOnSpawn = false
+    sg.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    sg.Parent = guiParent
+
+    -- Config persistence (JSON via writefile/readfile)
+    local cfgFolder = (opts.configuration and opts.configuration.folderName) or "WarnetopiaHub"
+    local cfgFile = cfgFolder .. "/" .. ((opts.configuration and opts.configuration.fileName) or "config_v5") .. ".json"
+    local savedCfg = {}
+    local flagSetters = {}
+    local flagValues = {}
+
+    pcall(function()
+        if isfile and readfile and isfile(cfgFile) then
+            local raw = readfile(cfgFile)
+            local decoded = HttpService:JSONDecode(raw)
+            if type(decoded) == "table" then savedCfg = decoded end
+        end
+    end)
+
+    local function saveConfig()
+        pcall(function()
+            if not writefile then return end
+            if makefolder and isfolder and not isfolder(cfgFolder) then makefolder(cfgFolder) end
+            writefile(cfgFile, HttpService:JSONEncode(flagValues))
+        end)
+    end
+
+    -- Main Window Frame
+    local main = Instance.new("Frame")
+    main.Name = "MainWindow"
+    main.AnchorPoint = Vector2.new(0.5, 0.5)
+    main.Position = UDim2.fromScale(0.5, 0.5)
+    main.Size = UDim2.fromOffset(720, 480)
+    main.BackgroundColor3 = THEME.Bg
+    main.BorderSizePixel = 0
+    main.ClipsDescendants = true
+    main.Active = true
+    main.Parent = sg
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+    local mainStroke = Instance.new("UIStroke", main)
+    mainStroke.Color = THEME.Border
+    mainStroke.Thickness = 1
+
+    -- Top Header (46px)
+    local header = Instance.new("Frame")
+    header.Name = "Header"
+    header.Size = UDim2.new(1, 0, 0, 46)
+    header.BackgroundColor3 = THEME.Header
+    header.BorderSizePixel = 0
+    header.Parent = main
+
+    local hDiv = Instance.new("Frame")
+    hDiv.Size = UDim2.new(1, 0, 0, 1)
+    hDiv.Position = UDim2.new(0, 0, 1, -1)
+    hDiv.BackgroundColor3 = THEME.Border
+    hDiv.BorderSizePixel = 0
+    hDiv.Parent = header
+
+    local titleLbl = Instance.new("TextLabel")
+    titleLbl.Position = UDim2.fromOffset(16, 6)
+    titleLbl.Size = UDim2.fromOffset(220, 18)
+    titleLbl.BackgroundTransparency = 1
+    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.Font = Enum.Font.GothamBold
+    titleLbl.TextSize = 14
+    titleLbl.TextColor3 = THEME.Text
+    titleLbl.Text = opts.name or "Warnetopia Hub"
+    titleLbl.Parent = header
+
+    local subLbl = Instance.new("TextLabel")
+    subLbl.Position = UDim2.fromOffset(16, 24)
+    subLbl.Size = UDim2.fromOffset(380, 14)
+    subLbl.BackgroundTransparency = 1
+    subLbl.TextXAlignment = Enum.TextXAlignment.Left
+    subLbl.Font = Enum.Font.Gotham
+    subLbl.TextSize = 11
+    subLbl.TextColor3 = THEME.Muted
+    subLbl.Text = opts.subtitle or "v5.0 | RightShift untuk buka/tutup"
+    subLbl.Parent = header
+
+    local function makeHeaderBtn(text, xOffset, bg, hoverBg, onClick)
+        local b = Instance.new("TextButton")
+        b.AnchorPoint = Vector2.new(1, 0.5)
+        b.Position = UDim2.new(1, xOffset, 0.5, 0)
+        b.Size = UDim2.fromOffset(28, 26)
+        b.BackgroundColor3 = bg
+        b.Text = text
+        b.TextColor3 = THEME.Text
+        b.Font = Enum.Font.GothamBold
+        b.TextSize = 12
+        b.AutoButtonColor = false
+        b.Parent = header
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        b.MouseEnter:Connect(function() tw(b, { BackgroundColor3 = hoverBg }, 0.12) end)
+        b.MouseLeave:Connect(function() tw(b, { BackgroundColor3 = bg }, 0.12) end)
+        b.MouseButton1Click:Connect(onClick)
+        return b
+    end
+
+    makeHeaderBtn("-", -44, THEME.Control, THEME.Hover, function()
+        main.Visible = false
+    end)
+    makeHeaderBtn("X", -10, THEME.Control, THEME.Crimson, function()
+        main.Visible = false
+    end)
+
+    -- Draggable Header
+    local dragging, dragStart, startPos
+    header.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragStart = inp.Position
+            startPos = main.Position
+        end
+    end)
+    trackConn(UserInputService.InputChanged, function(inp)
+        if dragging and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+            local delta = inp.Position - dragStart
+            main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+        end
+    end)
+    trackConn(UserInputService.InputEnded, function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    -- RightShift keyboard toggle (R-32)
+    trackConn(UserInputService.InputBegan, function(inp, gpe)
+        if not gpe and inp.KeyCode == Enum.KeyCode.RightShift then
+            main.Visible = not main.Visible
+        end
+    end)
+
+    -- Body Container
+    local body = Instance.new("Frame")
+    body.Position = UDim2.fromOffset(0, 46)
+    body.Size = UDim2.new(1, 0, 1, -46)
+    body.BackgroundTransparency = 1
+    body.Parent = main
+
+    -- Left Sidebar (152px)
+    local sidebar = Instance.new("Frame")
+    sidebar.Size = UDim2.new(0, 152, 1, 0)
+    sidebar.BackgroundColor3 = THEME.Sidebar
+    sidebar.BorderSizePixel = 0
+    sidebar.Parent = body
+
+    local sDiv = Instance.new("Frame")
+    sDiv.Size = UDim2.new(0, 1, 1, 0)
+    sDiv.Position = UDim2.new(1, -1, 0, 0)
+    sDiv.BackgroundColor3 = THEME.Border
+    sDiv.BorderSizePixel = 0
+    sDiv.Parent = sidebar
+
+    local navScroll = Instance.new("ScrollingFrame")
+    navScroll.Size = UDim2.new(1, 0, 1, -28)
+    navScroll.BackgroundTransparency = 1
+    navScroll.BorderSizePixel = 0
+    navScroll.ScrollBarThickness = 2
+    navScroll.ScrollBarImageColor3 = THEME.Border
+    navScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    navScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+    navScroll.Parent = sidebar
+    local navPad = Instance.new("UIPadding", navScroll)
+    navPad.PaddingTop = UDim.new(0, 10)
+    navPad.PaddingLeft = UDim.new(0, 8)
+    navPad.PaddingRight = UDim.new(0, 8)
+    local navList = Instance.new("UIListLayout", navScroll)
+    navList.Padding = UDim.new(0, 4)
+    navList.SortOrder = Enum.SortOrder.LayoutOrder
+
+    local creditLbl = Instance.new("TextLabel")
+    creditLbl.Position = UDim2.new(0, 12, 1, -22)
+    creditLbl.Size = UDim2.new(1, -16, 0, 16)
+    creditLbl.BackgroundTransparency = 1
+    creditLbl.TextXAlignment = Enum.TextXAlignment.Left
+    creditLbl.Font = Enum.Font.Gotham
+    creditLbl.TextSize = 10
+    creditLbl.TextColor3 = THEME.Muted
+    creditLbl.Text = "Aripaja | RightShift"
+    creditLbl.Parent = sidebar
+
+    -- Pages Container
+    local pagesHost = Instance.new("Frame")
+    pagesHost.Position = UDim2.fromOffset(152, 0)
+    pagesHost.Size = UDim2.new(1, -152, 1, 0)
+    pagesHost.BackgroundTransparency = 1
+    pagesHost.Parent = body
+
+    -- Toast Notification Stack (bottom-right)
+    local toastHost = Instance.new("Frame")
+    toastHost.Name = "Toasts"
+    toastHost.AnchorPoint = Vector2.new(1, 1)
+    toastHost.Position = UDim2.new(1, -16, 1, -16)
+    toastHost.Size = UDim2.fromOffset(300, 260)
+    toastHost.BackgroundTransparency = 1
+    toastHost.Parent = sg
+    local toastList = Instance.new("UIListLayout", toastHost)
+    toastList.VerticalAlignment = Enum.VerticalAlignment.Bottom
+    toastList.Padding = UDim.new(0, 8)
+
+    local winObj = { _main = main, _sg = sg }
+    local tabs = {}
+    local activeTab = nil
+
+    function winObj:Notify(nOpts)
+        pcall(function()
+            local children = toastHost:GetChildren()
+            local count = 0
+            for _, ch in ipairs(children) do
+                if ch:IsA("Frame") then count += 1 end
+            end
+            if count >= 4 then
+                for _, ch in ipairs(children) do
+                    if ch:IsA("Frame") then ch:Destroy() break end
+                end
+            end
+            local card = Instance.new("Frame")
+            card.Size = UDim2.new(1, 0, 0, 54)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = toastHost
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            local st = Instance.new("UIStroke", card)
+            st.Color = THEME.Accent
+            st.Thickness = 1
+
+            local t1 = Instance.new("TextLabel")
+            t1.Position = UDim2.fromOffset(12, 8)
+            t1.Size = UDim2.new(1, -24, 0, 16)
+            t1.BackgroundTransparency = 1
+            t1.TextXAlignment = Enum.TextXAlignment.Left
+            t1.Font = Enum.Font.GothamBold
+            t1.TextSize = 12
+            t1.TextColor3 = THEME.Text
+            t1.Text = tostring(nOpts.title or "Info")
+            t1.Parent = card
+
+            local t2 = Instance.new("TextLabel")
+            t2.Position = UDim2.fromOffset(12, 26)
+            t2.Size = UDim2.new(1, -24, 0, 22)
+            t2.BackgroundTransparency = 1
+            t2.TextXAlignment = Enum.TextXAlignment.Left
+            t2.TextWrapped = true
+            t2.Font = Enum.Font.Gotham
+            t2.TextSize = 11
+            t2.TextColor3 = THEME.Muted
+            t2.Text = tostring(nOpts.content or "")
+            t2.Parent = card
+
+            task.delay(3.2, function()
+                if card and card.Parent then
+                    tw(card, { BackgroundTransparency = 1 }, 0.18)
+                    task.wait(0.2)
+                    if card and card.Parent then card:Destroy() end
+                end
+            end)
+        end)
+    end
+
+    function winObj:Save()
+        saveConfig()
+    end
+
+    function winObj:Unload()
+        saveConfig()
+        if sg and sg.Parent then sg:Destroy() end
+    end
+
+    local function selectTab(tRec)
+        for _, rec in ipairs(tabs) do
+            local isSel = (rec == tRec)
+            rec.page.Visible = isSel
+            tw(rec.btn, {
+                BackgroundColor3 = isSel and THEME.Card or THEME.Sidebar,
+                TextColor3 = isSel and THEME.Text or THEME.Muted,
+            }, 0.14)
+            rec.indicator.Visible = isSel
+        end
+        activeTab = tRec
+    end
+
+    local function attachBuilderMethods(container, isRow)
+        local api = {}
+        local orderCounter = 0
+        local function nextOrder()
+            orderCounter += 1
+            return orderCounter
+        end
+
+        function api:CreateSection(sOpts)
+            local lbl = Instance.new("TextLabel")
+            lbl.LayoutOrder = nextOrder()
+            lbl.Size = UDim2.new(1, 0, 0, 22)
+            lbl.BackgroundTransparency = 1
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Font = Enum.Font.GothamBold
+            lbl.TextSize = 11
+            lbl.TextColor3 = THEME.AccentHi
+            lbl.Text = string.upper(tostring(sOpts.name or ""))
+            lbl.Parent = container
+            return lbl
+        end
+
+        function api:CreateGroup(gOpts)
+            local grp = Instance.new("Frame")
+            grp.LayoutOrder = nextOrder()
+            grp.Size = UDim2.new(1, 0, 0, 0)
+            grp.AutomaticSize = Enum.AutomaticSize.Y
+            grp.BackgroundTransparency = 1
+            grp.Parent = container
+            local gl = Instance.new("UIListLayout", grp)
+            gl.FillDirection = (gOpts and gOpts.direction == "Horizontal") and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
+            gl.Padding = UDim.new(0, 8)
+            gl.SortOrder = Enum.SortOrder.LayoutOrder
+            return attachBuilderMethods(grp, gOpts and gOpts.direction == "Horizontal")
+        end
+
+        function api:CreateStat(sOpts)
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = isRow and UDim2.new(0.49, -2, 0, 56) or UDim2.new(1, 0, 0, 56)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Position = UDim2.fromOffset(12, 8)
+            nameLbl.Size = UDim2.new(1, -24, 0, 14)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.Font = Enum.Font.GothamMedium
+            nameLbl.TextSize = 11
+            nameLbl.TextColor3 = THEME.Muted
+            nameLbl.Text = tostring(sOpts.name or "")
+            nameLbl.Parent = card
+
+            local valLbl = Instance.new("TextLabel")
+            valLbl.Position = UDim2.fromOffset(12, 24)
+            valLbl.Size = UDim2.new(1, -24, 0, 24)
+            valLbl.BackgroundTransparency = 1
+            valLbl.TextXAlignment = Enum.TextXAlignment.Left
+            valLbl.Font = Enum.Font.GothamBold
+            valLbl.TextSize = 18
+            valLbl.TextColor3 = THEME.Text
+            valLbl.Text = fmtCompact(sOpts.value or 0, sOpts.prefix, sOpts.suffix)
+            valLbl.Parent = card
+
+            return {
+                Set = function(_, v)
+                    valLbl.Text = fmtCompact(v, sOpts.prefix, sOpts.suffix)
+                end,
+            }
+        end
+
+        function api:CreateProgress(pOpts)
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = UDim2.new(1, 0, 0, 48)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+
+            local topLbl = Instance.new("TextLabel")
+            topLbl.Position = UDim2.fromOffset(12, 7)
+            topLbl.Size = UDim2.new(0.45, 0, 0, 16)
+            topLbl.BackgroundTransparency = 1
+            topLbl.TextXAlignment = Enum.TextXAlignment.Left
+            topLbl.Font = Enum.Font.GothamBold
+            topLbl.TextSize = 11
+            topLbl.TextColor3 = THEME.Text
+            topLbl.Text = tostring(pOpts.name or "")
+            topLbl.Parent = card
+
+            local rightLbl = Instance.new("TextLabel")
+            rightLbl.Position = UDim2.new(0.42, 0, 0, 7)
+            rightLbl.Size = UDim2.new(0.58, -12, 0, 16)
+            rightLbl.BackgroundTransparency = 1
+            rightLbl.TextXAlignment = Enum.TextXAlignment.Right
+            rightLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            rightLbl.Font = Enum.Font.RobotoMono
+            rightLbl.TextSize = 11
+            rightLbl.TextColor3 = THEME.Muted
+            rightLbl.Text = tostring(pOpts.text or "")
+            rightLbl.Parent = card
+
+            local track = Instance.new("Frame")
+            track.Position = UDim2.fromOffset(12, 29)
+            track.Size = UDim2.new(1, -24, 0, 8)
+            track.BackgroundColor3 = THEME.Control
+            track.BorderSizePixel = 0
+            track.Parent = card
+            Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+            local fill = Instance.new("Frame")
+            fill.Size = UDim2.new(0, 0, 1, 0)
+            fill.BackgroundColor3 = THEME.Accent
+            fill.BorderSizePixel = 0
+            fill.Parent = track
+            Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+            local rMin = (pOpts.range and pOpts.range[1]) or 0
+            local rMax = (pOpts.range and pOpts.range[2]) or 100
+            return {
+                Set = function(_, v)
+                    local pct = math.clamp(((tonumber(v) or 0) - rMin) / math.max(1, rMax - rMin), 0, 1)
+                    tw(fill, { Size = UDim2.new(pct, 0, 1, 0) }, 0.18)
+                end,
+                SetText = function(_, txt)
+                    rightLbl.Text = tostring(txt or "")
+                end,
+            }
+        end
+
+        function api:CreateText(tOpts)
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = UDim2.new(1, 0, 0, 0)
+            card.AutomaticSize = Enum.AutomaticSize.Y
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+            local pad = Instance.new("UIPadding", card)
+            pad.PaddingTop = UDim.new(0, 8)
+            pad.PaddingBottom = UDim.new(0, 8)
+            pad.PaddingLeft = UDim.new(0, 12)
+            pad.PaddingRight = UDim.new(0, 12)
+            local cl = Instance.new("UIListLayout", card)
+            cl.Padding = UDim.new(0, 3)
+
+            local head = Instance.new("TextLabel")
+            head.Size = UDim2.new(1, 0, 0, 15)
+            head.BackgroundTransparency = 1
+            head.TextXAlignment = Enum.TextXAlignment.Left
+            head.Font = Enum.Font.GothamBold
+            head.TextSize = 11
+            head.TextColor3 = THEME.Text
+            head.Text = tostring(tOpts.name or "")
+            head.Parent = card
+
+            local bodyLbl = Instance.new("TextLabel")
+            bodyLbl.Size = UDim2.new(1, 0, 0, 0)
+            bodyLbl.AutomaticSize = Enum.AutomaticSize.Y
+            bodyLbl.BackgroundTransparency = 1
+            bodyLbl.TextXAlignment = Enum.TextXAlignment.Left
+            bodyLbl.TextWrapped = true
+            bodyLbl.Font = Enum.Font.Gotham
+            bodyLbl.TextSize = 11
+            bodyLbl.TextColor3 = THEME.Muted
+            bodyLbl.Text = tostring(tOpts.text or "")
+            bodyLbl.Parent = card
+
+            return {
+                Set = function(_, txt)
+                    bodyLbl.Text = tostring(txt or "")
+                end,
+            }
+        end
+
+        function api:CreateToggle(tOpts)
+            local flag = tOpts.flag
+            local val = tOpts.value == true
+            if flag and savedCfg[flag] ~= nil then
+                val = savedCfg[flag] == true
+            end
+            if flag then flagValues[flag] = val end
+
+            local hasDesc = type(tOpts.description) == "string" and #tOpts.description > 0
+            local row = Instance.new("TextButton")
+            row.LayoutOrder = nextOrder()
+            row.Size = UDim2.new(1, 0, 0, hasDesc and 50 or 38)
+            row.BackgroundColor3 = THEME.Card
+            row.Text = ""
+            row.AutoButtonColor = false
+            row.BorderSizePixel = 0
+            row.Parent = container
+            Instance.new("UICorner", row).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", row).Color = THEME.Border
+
+            local title = Instance.new("TextLabel")
+            title.Position = UDim2.fromOffset(12, hasDesc and 7 or 11)
+            title.Size = UDim2.new(1, -68, 0, 16)
+            title.BackgroundTransparency = 1
+            title.TextXAlignment = Enum.TextXAlignment.Left
+            title.TextTruncate = Enum.TextTruncate.AtEnd
+            title.Font = Enum.Font.GothamMedium
+            title.TextSize = 12
+            title.TextColor3 = THEME.Text
+            title.Text = tostring(tOpts.name or "")
+            title.Parent = row
+
+            if hasDesc then
+                local desc = Instance.new("TextLabel")
+                desc.Position = UDim2.fromOffset(12, 24)
+                desc.Size = UDim2.new(1, -68, 0, 20)
+                desc.BackgroundTransparency = 1
+                desc.TextXAlignment = Enum.TextXAlignment.Left
+                desc.TextTruncate = Enum.TextTruncate.AtEnd
+                desc.Font = Enum.Font.Gotham
+                desc.TextSize = 10
+                desc.TextColor3 = THEME.Muted
+                desc.Text = tOpts.description
+                desc.Parent = row
+            end
+
+            local track = Instance.new("Frame")
+            track.AnchorPoint = Vector2.new(1, 0.5)
+            track.Position = UDim2.new(1, -12, 0.5, 0)
+            track.Size = UDim2.fromOffset(38, 20)
+            track.BackgroundColor3 = val and THEME.Accent or THEME.Control
+            track.BorderSizePixel = 0
+            track.Parent = row
+            Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+            local knob = Instance.new("Frame")
+            knob.AnchorPoint = Vector2.new(0, 0.5)
+            knob.Position = val and UDim2.new(1, -17, 0.5, 0) or UDim2.new(0, 3, 0.5, 0)
+            knob.Size = UDim2.fromOffset(14, 14)
+            knob.BackgroundColor3 = THEME.Text
+            knob.BorderSizePixel = 0
+            knob.Parent = track
+            Instance.new("UICorner", knob).CornerRadius = UDim.new(1, 0)
+
+            local function apply(newVal, silent)
+                val = newVal == true
+                if flag then flagValues[flag] = val end
+                tw(track, { BackgroundColor3 = val and THEME.Accent or THEME.Control }, 0.14)
+                tw(knob, { Position = val and UDim2.new(1, -17, 0.5, 0) or UDim2.new(0, 3, 0.5, 0) }, 0.14)
+                if not silent and tOpts.callback then
+                    task.spawn(pcall, tOpts.callback, val)
+                end
+                if not silent and flag then saveConfig() end
+            end
+
+            row.MouseEnter:Connect(function() tw(row, { BackgroundColor3 = THEME.Control }, 0.12) end)
+            row.MouseLeave:Connect(function() tw(row, { BackgroundColor3 = THEME.Card }, 0.12) end)
+            row.MouseButton1Click:Connect(function() apply(not val, false) end)
+
+            if flag and savedCfg[flag] ~= nil and tOpts.callback then
+                task.defer(pcall, tOpts.callback, val)
+            end
+            return { Set = function(_, v) apply(v, false) end }
+        end
+
+        function api:CreateButton(bOpts)
+            local btn = Instance.new("TextButton")
+            btn.LayoutOrder = nextOrder()
+            btn.Size = isRow and UDim2.new(0, 168, 0, 34) or UDim2.new(1, 0, 0, 34)
+            btn.BackgroundColor3 = THEME.Control
+            btn.Text = tostring(bOpts.name or "Action")
+            btn.TextColor3 = THEME.Text
+            btn.Font = Enum.Font.GothamMedium
+            btn.TextSize = 12
+            btn.TextTruncate = Enum.TextTruncate.AtEnd
+            btn.AutoButtonColor = false
+            btn.BorderSizePixel = 0
+            btn.Parent = container
+            Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+            local st = Instance.new("UIStroke", btn)
+            st.Color = THEME.Border
+            st.Thickness = 1
+
+            btn.MouseEnter:Connect(function()
+                tw(btn, { BackgroundColor3 = THEME.Accent }, 0.12)
+                tw(st, { Color = THEME.AccentHi }, 0.12)
+            end)
+            btn.MouseLeave:Connect(function()
+                tw(btn, { BackgroundColor3 = THEME.Control }, 0.12)
+                tw(st, { Color = THEME.Border }, 0.12)
+            end)
+            btn.MouseButton1Click:Connect(function()
+                if bOpts.callback then task.spawn(pcall, bOpts.callback) end
+            end)
+            return btn
+        end
+
+        function api:CreateSlider(sOpts)
+            local flag = sOpts.flag
+            local rMin = (sOpts.range and sOpts.range[1]) or 0
+            local rMax = (sOpts.range and sOpts.range[2]) or 100
+            local inc = sOpts.increment or 1
+            local suffix = sOpts.suffix or ""
+            local val = tonumber(sOpts.value) or rMin
+            if flag and tonumber(savedCfg[flag]) then
+                val = math.clamp(tonumber(savedCfg[flag]), rMin, rMax)
+            end
+            if flag then flagValues[flag] = val end
+
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = UDim2.new(1, 0, 0, 52)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+
+            local title = Instance.new("TextLabel")
+            title.Position = UDim2.fromOffset(12, 7)
+            title.Size = UDim2.new(0.7, 0, 0, 16)
+            title.BackgroundTransparency = 1
+            title.TextXAlignment = Enum.TextXAlignment.Left
+            title.Font = Enum.Font.GothamMedium
+            title.TextSize = 12
+            title.TextColor3 = THEME.Text
+            title.Text = tostring(sOpts.name or "")
+            title.Parent = card
+
+            local valLbl = Instance.new("TextLabel")
+            valLbl.Position = UDim2.new(0.7, 0, 0, 7)
+            valLbl.Size = UDim2.new(0.3, -12, 0, 16)
+            valLbl.BackgroundTransparency = 1
+            valLbl.TextXAlignment = Enum.TextXAlignment.Right
+            valLbl.Font = Enum.Font.RobotoMono
+            valLbl.TextSize = 11
+            valLbl.TextColor3 = THEME.AccentHi
+            valLbl.Text = tostring(val) .. suffix
+            valLbl.Parent = card
+
+            local track = Instance.new("TextButton")
+            track.Position = UDim2.fromOffset(12, 31)
+            track.Size = UDim2.new(1, -24, 0, 10)
+            track.BackgroundColor3 = THEME.Control
+            track.Text = ""
+            track.AutoButtonColor = false
+            track.BorderSizePixel = 0
+            track.Parent = card
+            Instance.new("UICorner", track).CornerRadius = UDim.new(1, 0)
+
+            local fill = Instance.new("Frame")
+            fill.Size = UDim2.new(math.clamp((val - rMin) / math.max(0.0001, rMax - rMin), 0, 1), 0, 1, 0)
+            fill.BackgroundColor3 = THEME.Accent
+            fill.BorderSizePixel = 0
+            fill.Parent = track
+            Instance.new("UICorner", fill).CornerRadius = UDim.new(1, 0)
+
+            local function setVal(newVal, silent)
+                local stepped = math.round((newVal - rMin) / inc) * inc + rMin
+                val = math.clamp(math.floor(stepped * 100 + 0.5) / 100, rMin, rMax)
+                if flag then flagValues[flag] = val end
+                valLbl.Text = tostring(val) .. suffix
+                local pct = math.clamp((val - rMin) / math.max(0.0001, rMax - rMin), 0, 1)
+                fill.Size = UDim2.new(pct, 0, 1, 0)
+                if not silent and sOpts.callback then
+                    task.spawn(pcall, sOpts.callback, val)
+                end
+            end
+
+            local sliding = false
+            local function updateFromX(x)
+                local rel = math.clamp((x - track.AbsolutePosition.X) / math.max(1, track.AbsoluteSize.X), 0, 1)
+                setVal(rMin + rel * (rMax - rMin), false)
+            end
+            track.InputBegan:Connect(function(inp)
+                if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                    sliding = true
+                    updateFromX(inp.Position.X)
+                end
+            end)
+            trackConn(UserInputService.InputChanged, function(inp)
+                if sliding and (inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch) then
+                    updateFromX(inp.Position.X)
+                end
+            end)
+            trackConn(UserInputService.InputEnded, function(inp)
+                if sliding and (inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch) then
+                    sliding = false
+                    if flag then saveConfig() end
+                end
+            end)
+
+            if flag and tonumber(savedCfg[flag]) and sOpts.callback then
+                task.defer(pcall, sOpts.callback, val)
+            end
+            return { Set = function(_, v) setVal(v, false) end }
+        end
+
+        function api:CreateDropdown(dOpts)
+            local flag = dOpts.flag
+            local options = dOpts.options or {}
+            local cur = dOpts.value or options[1] or ""
+            if flag and not dOpts.forgetState and type(savedCfg[flag]) == "string" then
+                cur = savedCfg[flag]
+            end
+            if flag and not dOpts.forgetState then flagValues[flag] = cur end
+
+            local wrap = Instance.new("Frame")
+            wrap.LayoutOrder = nextOrder()
+            wrap.Size = UDim2.new(1, 0, 0, 0)
+            wrap.AutomaticSize = Enum.AutomaticSize.Y
+            wrap.BackgroundColor3 = THEME.Card
+            wrap.BorderSizePixel = 0
+            wrap.Parent = container
+            Instance.new("UICorner", wrap).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", wrap).Color = THEME.Border
+            local wl = Instance.new("UIListLayout", wrap)
+            wl.SortOrder = Enum.SortOrder.LayoutOrder
+
+            local headBtn = Instance.new("TextButton")
+            headBtn.LayoutOrder = 1
+            headBtn.Size = UDim2.new(1, 0, 0, 38)
+            headBtn.BackgroundTransparency = 1
+            headBtn.Text = ""
+            headBtn.AutoButtonColor = false
+            headBtn.Parent = wrap
+
+            local nameLbl = Instance.new("TextLabel")
+            nameLbl.Position = UDim2.fromOffset(12, 4)
+            nameLbl.Size = UDim2.new(1, -40, 0, 14)
+            nameLbl.BackgroundTransparency = 1
+            nameLbl.TextXAlignment = Enum.TextXAlignment.Left
+            nameLbl.Font = Enum.Font.Gotham
+            nameLbl.TextSize = 10
+            nameLbl.TextColor3 = THEME.Muted
+            nameLbl.Text = tostring(dOpts.name or "")
+            nameLbl.Parent = headBtn
+
+            local selLbl = Instance.new("TextLabel")
+            selLbl.Position = UDim2.fromOffset(12, 18)
+            selLbl.Size = UDim2.new(1, -40, 0, 16)
+            selLbl.BackgroundTransparency = 1
+            selLbl.TextXAlignment = Enum.TextXAlignment.Left
+            selLbl.TextTruncate = Enum.TextTruncate.AtEnd
+            selLbl.Font = Enum.Font.GothamMedium
+            selLbl.TextSize = 12
+            selLbl.TextColor3 = THEME.Text
+            selLbl.Text = tostring(cur)
+            selLbl.Parent = headBtn
+
+            local chev = Instance.new("TextLabel")
+            chev.AnchorPoint = Vector2.new(1, 0.5)
+            chev.Position = UDim2.new(1, -12, 0.5, 0)
+            chev.Size = UDim2.fromOffset(16, 16)
+            chev.BackgroundTransparency = 1
+            chev.Font = Enum.Font.GothamBold
+            chev.TextSize = 11
+            chev.TextColor3 = THEME.Muted
+            chev.Text = "v"
+            chev.Parent = headBtn
+
+            local listFrame = Instance.new("ScrollingFrame")
+            listFrame.LayoutOrder = 2
+            listFrame.Visible = false
+            listFrame.Size = UDim2.new(1, 0, 0, math.min(168, math.max(32, #options * 28 + 8)))
+            listFrame.BackgroundColor3 = THEME.Bg
+            listFrame.BorderSizePixel = 0
+            listFrame.ScrollBarThickness = 3
+            listFrame.ScrollBarImageColor3 = THEME.Border
+            listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
+            listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
+            listFrame.Parent = wrap
+            local lp = Instance.new("UIPadding", listFrame)
+            lp.PaddingTop = UDim.new(0, 4)
+            lp.PaddingBottom = UDim.new(0, 4)
+            lp.PaddingLeft = UDim.new(0, 6)
+            lp.PaddingRight = UDim.new(0, 6)
+            local ll = Instance.new("UIListLayout", listFrame)
+            ll.Padding = UDim.new(0, 2)
+
+            for _, opt in ipairs(options) do
+                local ob = Instance.new("TextButton")
+                ob.Size = UDim2.new(1, 0, 0, 26)
+                ob.BackgroundColor3 = THEME.Card
+                ob.Text = "  " .. tostring(opt)
+                ob.TextXAlignment = Enum.TextXAlignment.Left
+                ob.TextTruncate = Enum.TextTruncate.AtEnd
+                ob.Font = Enum.Font.Gotham
+                ob.TextSize = 11
+                ob.TextColor3 = THEME.Text
+                ob.AutoButtonColor = false
+                ob.BorderSizePixel = 0
+                ob.Parent = listFrame
+                Instance.new("UICorner", ob).CornerRadius = UDim.new(0, 4)
+                ob.MouseEnter:Connect(function() tw(ob, { BackgroundColor3 = THEME.Hover }, 0.1) end)
+                ob.MouseLeave:Connect(function() tw(ob, { BackgroundColor3 = THEME.Card }, 0.1) end)
+                ob.MouseButton1Click:Connect(function()
+                    cur = opt
+                    selLbl.Text = tostring(opt)
+                    listFrame.Visible = false
+                    chev.Text = "v"
+                    if flag and not dOpts.forgetState then
+                        flagValues[flag] = opt
+                        saveConfig()
+                    end
+                    if dOpts.callback then task.spawn(pcall, dOpts.callback, opt) end
+                end)
+            end
+
+            headBtn.MouseButton1Click:Connect(function()
+                listFrame.Visible = not listFrame.Visible
+                chev.Text = listFrame.Visible and "^" or "v"
+            end)
+
+            if flag and not dOpts.forgetState and type(savedCfg[flag]) == "string" and dOpts.callback then
+                task.defer(pcall, dOpts.callback, cur)
+            end
+            return { Set = function(_, v) cur = v selLbl.Text = tostring(v) end }
+        end
+
+        function api:CreateInput(iOpts)
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = UDim2.new(1, 0, 0, 56)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+
+            local lbl = Instance.new("TextLabel")
+            lbl.Position = UDim2.fromOffset(12, 6)
+            lbl.Size = UDim2.new(1, -24, 0, 14)
+            lbl.BackgroundTransparency = 1
+            lbl.TextXAlignment = Enum.TextXAlignment.Left
+            lbl.Font = Enum.Font.GothamMedium
+            lbl.TextSize = 11
+            lbl.TextColor3 = THEME.Muted
+            lbl.Text = tostring(iOpts.name or "")
+            lbl.Parent = card
+
+            local box = Instance.new("TextBox")
+            box.Position = UDim2.fromOffset(12, 24)
+            box.Size = UDim2.new(1, -24, 0, 24)
+            box.BackgroundColor3 = THEME.Control
+            box.Text = ""
+            box.PlaceholderText = tostring(iOpts.placeholder or "")
+            box.PlaceholderColor3 = THEME.Muted
+            box.TextColor3 = THEME.Text
+            box.TextXAlignment = Enum.TextXAlignment.Left
+            box.Font = Enum.Font.Gotham
+            box.TextSize = 11
+            box.ClearTextOnFocus = false
+            box.BorderSizePixel = 0
+            box.Parent = card
+            Instance.new("UICorner", box).CornerRadius = UDim.new(0, 5)
+            local bp = Instance.new("UIPadding", box)
+            bp.PaddingLeft = UDim.new(0, 8)
+
+            box.FocusLost:Connect(function(enterPressed)
+                if enterPressed and iOpts.callback then
+                    task.spawn(pcall, iOpts.callback, box.Text)
+                end
+            end)
+            return box
+        end
+
+        function api:CreateConsole(cOpts)
+            local h = cOpts.height or 100
+            local maxL = cOpts.maxLines or 60
+            local lines = {}
+
+            local card = Instance.new("Frame")
+            card.LayoutOrder = nextOrder()
+            card.Size = UDim2.new(1, 0, 0, h + 26)
+            card.BackgroundColor3 = THEME.Card
+            card.BorderSizePixel = 0
+            card.Parent = container
+            Instance.new("UICorner", card).CornerRadius = UDim.new(0, 8)
+            Instance.new("UIStroke", card).Color = THEME.Border
+
+            local head = Instance.new("TextLabel")
+            head.Position = UDim2.fromOffset(12, 6)
+            head.Size = UDim2.new(1, -24, 0, 14)
+            head.BackgroundTransparency = 1
+            head.TextXAlignment = Enum.TextXAlignment.Left
+            head.Font = Enum.Font.GothamBold
+            head.TextSize = 11
+            head.TextColor3 = THEME.Text
+            head.Text = tostring(cOpts.name or "Log")
+            head.Parent = card
+
+            local sf = Instance.new("ScrollingFrame")
+            sf.Position = UDim2.fromOffset(8, 24)
+            sf.Size = UDim2.new(1, -16, 0, h - 4)
+            sf.BackgroundColor3 = THEME.Bg
+            sf.BorderSizePixel = 0
+            sf.ScrollBarThickness = 3
+            sf.ScrollBarImageColor3 = THEME.Border
+            sf.AutomaticCanvasSize = Enum.AutomaticSize.Y
+            sf.CanvasSize = UDim2.new(0, 0, 0, 0)
+            sf.Parent = card
+            Instance.new("UICorner", sf).CornerRadius = UDim.new(0, 6)
+
+            local txt = Instance.new("TextLabel")
+            txt.Size = UDim2.new(1, -10, 0, 0)
+            txt.Position = UDim2.fromOffset(6, 4)
+            txt.AutomaticSize = Enum.AutomaticSize.Y
+            txt.BackgroundTransparency = 1
+            txt.TextXAlignment = Enum.TextXAlignment.Left
+            txt.TextYAlignment = Enum.TextYAlignment.Top
+            txt.TextWrapped = true
+            txt.Font = Enum.Font.RobotoMono
+            txt.TextSize = 10
+            txt.TextColor3 = THEME.Muted
+            txt.Text = "Belum ada log."
+            txt.Parent = sf
+
+            return {
+                Append = function(_, line)
+                    table.insert(lines, tostring(line))
+                    if #lines > maxL then table.remove(lines, 1) end
+                    txt.Text = table.concat(lines, "\n")
+                    if cOpts.follow then
+                        sf.CanvasPosition = Vector2.new(0, math.max(0, txt.AbsoluteSize.Y))
+                    end
+                end,
+                Set = function(_, raw)
+                    table.clear(lines)
+                    txt.Text = (raw and #raw > 0) and tostring(raw) or "Belum ada log."
+                end,
+            }
+        end
+
+        return api
+    end
+
+    function winObj:CreateTab(tOpts)
+        local idx = #tabs + 1
+        local btn = Instance.new("TextButton")
+        btn.LayoutOrder = idx
+        btn.Size = UDim2.new(1, 0, 0, 34)
+        btn.BackgroundColor3 = THEME.Sidebar
+        btn.Text = "   " .. tostring(tOpts.name or ("Tab " .. idx))
+        btn.TextXAlignment = Enum.TextXAlignment.Left
+        btn.Font = Enum.Font.GothamMedium
+        btn.TextSize = 12
+        btn.TextColor3 = THEME.Muted
+        btn.AutoButtonColor = false
+        btn.BorderSizePixel = 0
+        btn.Parent = navScroll
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+
+        local ind = Instance.new("Frame")
+        ind.Position = UDim2.new(0, 0, 0.2, 0)
+        ind.Size = UDim2.new(0, 3, 0.6, 0)
+        ind.BackgroundColor3 = THEME.AccentHi
+        ind.BorderSizePixel = 0
+        ind.Visible = false
+        ind.Parent = btn
+        Instance.new("UICorner", ind).CornerRadius = UDim.new(1, 0)
+
+        local page = Instance.new("ScrollingFrame")
+        page.Name = "Page_" .. tostring(tOpts.name or idx)
+        page.Size = UDim2.fromScale(1, 1)
+        page.BackgroundTransparency = 1
+        page.BorderSizePixel = 0
+        page.ScrollBarThickness = 4
+        page.ScrollBarImageColor3 = THEME.Border
+        page.AutomaticCanvasSize = Enum.AutomaticSize.Y
+        page.CanvasSize = UDim2.new(0, 0, 0, 0)
+        page.Visible = false
+        page.Parent = pagesHost
+        local pp = Instance.new("UIPadding", page)
+        pp.PaddingTop = UDim.new(0, 12)
+        pp.PaddingBottom = UDim.new(0, 16)
+        pp.PaddingLeft = UDim.new(0, 14)
+        pp.PaddingRight = UDim.new(0, 14)
+        local pl = Instance.new("UIListLayout", page)
+        pl.Padding = UDim.new(0, 8)
+        pl.SortOrder = Enum.SortOrder.LayoutOrder
+
+        local rec = { btn = btn, indicator = ind, page = page }
+        table.insert(tabs, rec)
+
+        btn.MouseEnter:Connect(function()
+            if activeTab ~= rec then tw(btn, { BackgroundColor3 = THEME.Control }, 0.12) end
+        end)
+        btn.MouseLeave:Connect(function()
+            if activeTab ~= rec then tw(btn, { BackgroundColor3 = THEME.Sidebar }, 0.12) end
+        end)
+        btn.MouseButton1Click:Connect(function() selectTab(rec) end)
+
+        if idx == 1 then selectTab(rec) end
+        return attachBuilderMethods(page, false)
+    end
+
+    return winObj
+end
+
+local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v4.0 | WarnetOS, Smart ROI & Ops HUD",
-    sidebarLayout = true,
+    subtitle = "v5.0 | Bespoke Ops UI, 4-Phase Smart ROI & Aesthetic Layout",
     configuration = {
-        autoSave = true,
-        autoLoad = true,
         folderName = "WarnetopiaHub",
-        fileName = "config_v2",
+        fileName = "config_v5",
     },
 })
 
@@ -684,42 +1758,23 @@ local function notify(title, content)
     end)
 end
 
--- Viewport-clamped window helper
-local cachedRayfieldFrame = nil
 local function getRayfieldFrame()
-    if cachedRayfieldFrame and cachedRayfieldFrame.Parent then
-        return cachedRayfieldFrame
-    end
-    if setthreadidentity then pcall(setthreadidentity, 8) end
-    local ok, res = pcall(function()
-        local hui = (gethui and gethui()) or game:GetService("CoreGui")
-        if not hui then return nil end
-        for _, sg in ipairs(hui:GetChildren()) do
-            if sg:IsA("ScreenGui") then
-                local f = sg:FindFirstChild("Warnetopia Hub")
-                if f and f:IsA("GuiObject") then return f end
-            end
-        end
-        return nil
-    end)
-    if ok and res then cachedRayfieldFrame = res end
-    return ok and res or nil
+    return window and window._main or nil
 end
 
 local function clampWindow(forceCenter)
-    if setthreadidentity then pcall(setthreadidentity, 8) end
     pcall(function()
-        local f = getRayfieldFrame()
+        local f = window and window._main
         local cam = workspace.CurrentCamera
         if not f or not cam then return end
         local vp = cam.ViewportSize
         if vp.X <= 0 or vp.Y <= 0 then return end
-        local sz = f.AbsoluteSize
-        local anc = f.AnchorPoint
         if forceCenter then
-            f.Position = UDim2.fromOffset(math.round(vp.X * 0.5), math.round(vp.Y * 0.5))
+            f.Position = UDim2.fromScale(0.5, 0.5)
             return
         end
+        local sz = f.AbsoluteSize
+        local anc = f.AnchorPoint
         local minX = sz.X * anc.X + 12
         local maxX = math.max(minX, vp.X - sz.X * (1 - anc.X) - 12)
         local minY = sz.Y * anc.Y + 12
@@ -733,11 +1788,6 @@ local function clampWindow(forceCenter)
         end
     end)
 end
-
-task.defer(function()
-    task.wait(0.25)
-    clampWindow(true)
-end)
 
 -- =========================================================
 -- FLOATING OPS MINI-HUD (Deep Slate #0D1117 + Deep Teal #0F766E)
@@ -1514,7 +2564,7 @@ local function runSmartStepInner(snap, view)
         end
     end
 
-    -- 6. GOAL: Expand Rooms (only hold cash before upgrades if avgStationStars >= 2.5 or Fast Expand)
+    -- 6. GOAL: Expand Rooms (4-Phase aware: don't freeze upgrades in Phase 2 while avgStationStars < 3.0!)
     local hasDeskSpace = S_FLAGS.smartExpandDesks and findPoseForItem("desk_basic", view) ~= nil
     if S_FLAGS.smartExpandRooms then
         local nextRoom = nil
@@ -1538,9 +2588,9 @@ local function runSmartStepInner(snap, view)
             end
         end
         if nextRoom then
-            local wantRoomNow = (spendable >= nextRoom.price)
+            local wantRoomNow = (spendable >= nextRoom.price and avgStationStars >= 2.6)
                 or (S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" and deskCount >= 6)
-                or (not hasDeskSpace and avgStationStars >= 2.5)
+                or (not hasDeskSpace and avgStationStars >= 3.2)
             if wantRoomNow then
                 if spendable >= nextRoom.price then
                     return act("Expand Room: " .. (nextRoom.buyName or nextRoom.name), function()
@@ -1553,21 +2603,21 @@ local function runSmartStepInner(snap, view)
         end
     end
 
-    -- 7 & 8. GOAL: True ROI-Weighted Hardware Upgrades vs Expand New Stations
+    -- 7 & 8. 4-PHASE EARLY-TO-ENDGAME ENGINE: Focus-Fire Star Push + Reachable Tier-Jump ROI
     local function tryExpandStation()
         if not (S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap) then return nil end
         local desks = getUnlockedByKind("desk", level, snap)
         local chosenDesk = Catalog.BY_ID.desk_basic
-        if S_FLAGS.smartMode == "Max Stars (4-5★)" then
+        if S_FLAGS.smartMode == "Max Stars (4-5★)" or level >= 12 then
             for _, d in ipairs(desks) do
-                if not d.consoleOnly and isOsShopBuyable(d.id, d, snap) then
+                if not d.consoleOnly and isOsShopBuyable(d.id, d, snap) and d.price <= math.max(spendable * 0.5, 450000) then
                     chosenDesk = d
                     break
                 end
             end
         end
         if chosenDesk then
-            local needTotal = chosenDesk.price + 245000
+            local needTotal = chosenDesk.price + ((level >= 6) and 450000 or 245000)
             if spendable >= needTotal then
                 return function()
                     return act("Expand Station: buy " .. chosenDesk.name, function()
@@ -1586,37 +2636,65 @@ local function runSmartStepInner(snap, view)
 
     local function tryBestUpgrade()
         if not S_FLAGS.smartUpgrade then return nil end
-        local bestPerKind = {}
-        local kindWeight = { unit_pc = 3.0, unit_console = 3.0, display = 2.0, seat = 1.6, keyboard = 1.2, mouse = 1.1 }
+        local kindWeight = { unit_pc = 3.5, unit_console = 3.5, display = 2.2, seat = 1.7, keyboard = 1.3, mouse = 1.2 }
+        local unlockedByKind = {}
         for k, _ in pairs(kindWeight) do
-            local list = getUnlockedByKind(k, level, snap)
-            bestPerKind[k] = list[1]
+            unlockedByKind[k] = getUnlockedByKind(k, level, snap) -- sorted highest tier first
         end
+
+        -- Compute per-desk min/max tier so we Focus-Fire finish a station's star jump!
+        local deskMaxTier, deskMinTier = {}, {}
+        for _, rec in pairs(view.objects) do
+            if rec.p then
+                local c = Catalog.BY_ID[rec.id]
+                if c and kindWeight[c.kind] then
+                    local t = c.tier or 1
+                    deskMaxTier[rec.p] = math.max(deskMaxTier[rec.p] or 0, t)
+                    deskMinTier[rec.p] = math.min(deskMinTier[rec.p] or 99, t)
+                end
+            end
+        end
+
+        -- Reachable budget window: avoids stalling 15 days on a 15M endgame part when 1-2M mid/high upgrades multiply income 5x NOW!
+        local isEndgame = (level >= 25 or avgStationStars >= 4.2)
+        local reachableCap = isEndgame and math.huge or math.max(spendable * 1.45, income * 2.5, 650000)
 
         local bestGoal = nil
         for _, rec in pairs(view.objects) do
             if rec.p and not view.busy[rec.p] then
                 local cur = Catalog.BY_ID[rec.id]
                 local w = cur and kindWeight[cur.kind]
-                local topCand = cur and bestPerKind[cur.kind]
-                if w and topCand and itemScore(topCand) > itemScore(cur) then
+                local cands = cur and unlockedByKind[cur.kind]
+                if w and cands and #cands > 0 then
                     local desk = view.objects[rec.p]
                     local mode = desk and PlaceLogic.stationMode(desk, view)
-                    local cand = topCand
-                    if mode == "pc" and cand.tvOnly then
-                        for _, alt in ipairs(getUnlockedByKind("display", level, snap)) do
-                            if not alt.tvOnly then cand = alt break end
+                    -- Pick HIGHEST reachable tier above cur (or cheapest tier above cur if all exceed reachableCap)
+                    local chosenCand = nil
+                    local cheapestHigher = nil
+                    for _, cand in ipairs(cands) do
+                        local compat = true
+                        if mode == "pc" and cand.tvOnly then compat = false
+                        elseif mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse") then compat = false end
+                        if compat and itemScore(cand) > itemScore(cur) then
+                            if not cheapestHigher or cand.price < cheapestHigher.price then
+                                cheapestHigher = cand
+                            end
+                            if cand.price <= reachableCap then
+                                chosenCand = cand -- cands is sorted highest-tier first, so first reachable = highest reachable!
+                                break
+                            end
                         end
-                    elseif mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse") then
-                        cand = nil
                     end
-                    if cand and itemScore(cand) > itemScore(cur) then
-                        local tierGain = math.max(1, (cand.tier or 1) - (cur.tier or 1))
-                        -- Bonus for upgrading lowest-tier bottleneck parts + affordable right now
-                        local affordBonus = (spendable >= cand.price) and 1.35 or 1.0
-                        local roi = ((tierGain * w * 1000000) / math.max(10000, cand.price)) * affordBonus
+                    chosenCand = chosenCand or cheapestHigher
+                    if chosenCand then
+                        local curTier = cur.tier or 1
+                        local tierGain = math.max(1, (chosenCand.tier or 1) - curTier)
+                        -- Focus-Fire bonus: prioritize finishing stations that already have a higher-tier part (immediate star + hourly rate jump!)
+                        local focusBonus = ((deskMaxTier[rec.p] or 1) > curTier) and 1.65 or 1.0
+                        local affordBonus = (spendable >= chosenCand.price) and 1.35 or 1.0
+                        local roi = ((tierGain * w * 1000000) / math.max(10000, chosenCand.price)) * focusBonus * affordBonus
                         if not bestGoal or roi > bestGoal.roi then
-                            bestGoal = { rec = rec, cur = cur, cand = cand, roi = roi }
+                            bestGoal = { rec = rec, cur = cur, cand = chosenCand, roi = roi }
                         end
                     end
                 end
@@ -1626,22 +2704,23 @@ local function runSmartStepInner(snap, view)
         if bestGoal then
             if spendable >= bestGoal.cand.price then
                 return function()
-                    return act("ROI Upgrade: " .. bestGoal.cur.name .. " -> " .. bestGoal.cand.name, function()
+                    return act("Focus Upgrade: " .. bestGoal.cur.name .. " -> " .. bestGoal.cand.name, function()
                         markBuyAttempt(bestGoal.cand.id)
                         sendAction("buy", { id = bestGoal.cand.id })
                     end)
                 end
             else
                 return function()
-                    return saving("ROI Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
+                    return saving("Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
                 end
             end
         end
         return nil
     end
 
+    -- Phase 1 (deskCount < 5): expand first. Phase 2 (avg < 3.2): upgrade first! Phase 3/4: balance stars & expansion.
     local upgradeFirst = S_FLAGS.smartMode == "Max Stars (4-5★)"
-        or (S_FLAGS.smartMode ~= "Fast Expand (Desks & Rooms)" and deskCount >= 5 and (level >= 5 or ((S_FLAGS.autoStars or S_FLAGS.kaitunMode) and (snap.rep or 0) < S_FLAGS.targetStars)))
+        or (S_FLAGS.smartMode ~= "Fast Expand (Desks & Rooms)" and deskCount >= 5 and (avgStationStars < 3.5 or level >= 5 or ((S_FLAGS.autoStars or S_FLAGS.kaitunMode) and (snap.rep or 0) < S_FLAGS.targetStars)))
 
     if upgradeFirst then
         local up = tryBestUpgrade()
@@ -2836,8 +3915,8 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v4.0",
-    text = "Dibuat oleh: Aripaja\nUI Framework: Rayfield Gen2 + Ops Mini-HUD\nRepository: github.com/luckyckz/warnetopia-hub",
+    name = "Warnetopia Hub v5.0",
+    text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI (Bespoke) + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
 tabInfo:CreateText({
@@ -3593,4 +4672,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v4.0", "Ops Mini-HUD, Smart ROI Engine & Anti-Stuck Watchdogs aktif.")
+notify("Warnetopia Hub v5.0", "Bespoke Studio UI, 4-Phase Smart ROI & Aesthetic Layout siap!")
