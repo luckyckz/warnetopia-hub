@@ -312,8 +312,8 @@ local function findPoseForItem(itemId, view)
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
-            for x = z.x0 + 0.5, z.x1 - 0.5, 0.5 do
-                for zc = z.z0 + 0.5, z.z1 - 0.5, 0.5 do
+            for x = z.x0 + 0.25, z.x1 - 0.25, 0.25 do
+                for zc = z.z0 + 0.25, z.z1 - 0.25, 0.25 do
                     for _, r in ipairs(rots) do
                         local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
                         if ok then
@@ -395,42 +395,49 @@ end
 
 -- Keep Rayfield Gen2 window inside viewport so it never sticks off-screen
 local function getRayfieldFrame()
-    local ok, hui = pcall(function() return gethui and gethui() or game:GetService("CoreGui") end)
-    if not ok or not hui then return nil end
-    for _, sg in ipairs(hui:GetChildren()) do
-        if sg:IsA("ScreenGui") then
-            local f = sg:FindFirstChild("Warnetopia Hub")
-            if f and f:IsA("GuiObject") then
-                return f
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    local ok, res = pcall(function()
+        local hui = (gethui and gethui()) or game:GetService("CoreGui")
+        if not hui then return nil end
+        for _, sg in ipairs(hui:GetChildren()) do
+            if sg:IsA("ScreenGui") then
+                local f = sg:FindFirstChild("Warnetopia Hub")
+                if f and f:IsA("GuiObject") then
+                    return f
+                end
             end
         end
-    end
-    return nil
+        return nil
+    end)
+    return ok and res or nil
 end
 
 local function clampWindow(forceCenter)
-    local f = getRayfieldFrame()
-    local cam = workspace.CurrentCamera
-    if not f or not cam then return end
-    local vp = cam.ViewportSize
-    if vp.X <= 0 or vp.Y <= 0 then return end
-    local sz = f.AbsoluteSize
-    local anc = f.AnchorPoint
-    if forceCenter then
-        f.Position = UDim2.fromOffset(math.round(vp.X * 0.5), math.round(vp.Y * 0.5))
-        return
-    end
-    local minX = sz.X * anc.X + 12
-    local maxX = math.max(minX, vp.X - sz.X * (1 - anc.X) - 12)
-    local minY = sz.Y * anc.Y + 12
-    local maxY = math.max(minY, vp.Y - sz.Y * (1 - anc.Y) - 12)
-    local top = f.AbsolutePosition.Y
-    local left = f.AbsolutePosition.X
-    if top < 8 or top + sz.Y > vp.Y - 8 or left < 8 or left + sz.X > vp.X - 8 then
-        local cx = math.clamp(left + sz.X * anc.X, minX, maxX)
-        local cy = math.clamp(top + sz.Y * anc.Y, minY, maxY)
-        f.Position = UDim2.fromOffset(math.round(cx), math.round(cy))
-    end
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    pcall(function()
+        local f = getRayfieldFrame()
+        local cam = workspace.CurrentCamera
+        if not f or not cam then return end
+        local vp = cam.ViewportSize
+        if vp.X <= 0 or vp.Y <= 0 then return end
+        local sz = f.AbsoluteSize
+        local anc = f.AnchorPoint
+        if forceCenter then
+            f.Position = UDim2.fromOffset(math.round(vp.X * 0.5), math.round(vp.Y * 0.5))
+            return
+        end
+        local minX = sz.X * anc.X + 12
+        local maxX = math.max(minX, vp.X - sz.X * (1 - anc.X) - 12)
+        local minY = sz.Y * anc.Y + 12
+        local maxY = math.max(minY, vp.Y - sz.Y * (1 - anc.Y) - 12)
+        local top = f.AbsolutePosition.Y
+        local left = f.AbsolutePosition.X
+        if top < 8 or top + sz.Y > vp.Y - 8 or left < 8 or left + sz.X > vp.X - 8 then
+            local cx = math.clamp(left + sz.X * anc.X, minX, maxX)
+            local cy = math.clamp(top + sz.Y * anc.Y, minY, maxY)
+            f.Position = UDim2.fromOffset(math.round(cx), math.round(cy))
+        end
+    end)
 end
 
 task.defer(function()
