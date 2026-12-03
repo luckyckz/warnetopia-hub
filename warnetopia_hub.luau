@@ -162,7 +162,8 @@ local function fmtMoney(n)
     return sign .. "Rp " .. out
 end
 
--- Safe movement respecting GameConfig.MOVE_GUARD (~16.38 studs/s) with noclip transit, watchdog & instant cancel
+-- Safe movement & configurable tween speed (smooth / turbo burst / MOVE_GUARD safe)
+local S_FLAGS
 local movingLock = false
 local movingLockSince = 0
 local walkCancel = false
@@ -170,6 +171,30 @@ local walkCancel = false
 local function stopWalking()
     walkCancel = true
     movingLock = false
+end
+
+local function hasFastBuff(snap)
+    for _, b in ipairs((snap and snap.life and snap.life.buffs) or {}) do
+        if b.id == "fast" or b.buff == "fast" then
+            return true
+        end
+    end
+    return false
+end
+
+local function resolveTweenSpeed()
+    local mode = (S_FLAGS and S_FLAGS.tweenMode) or "Custom Speed (Slider)"
+    local custom = tonumber(S_FLAGS and S_FLAGS.tweenSpeed) or 28
+    local baseSafe = (GameConfig.PLAYER_SPEED or 3.6) * S * ((GameConfig.MOVE_GUARD and GameConfig.MOVE_GUARD.margin or 1.3) - 0.04)
+    if hasFastBuff(getSnap()) then
+        baseSafe = baseSafe * 1.32
+    end
+    if mode == "Safe Anti-Rubberband" then
+        return math.max(15.8, baseSafe), false
+    elseif mode == "Turbo Burst (Anti-Rubberband)" then
+        return math.clamp(custom, 12, 120), true
+    end
+    return math.clamp(custom, 12, 120), false
 end
 
 local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
@@ -197,7 +222,6 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
     movingLockSince = os.clock()
     walkCancel = false
 
-    -- Save original CanCollide states so we restore them cleanly after transit
     local savedCollide = {}
     for _, part in ipairs(char:GetDescendants()) do
         if part:IsA("BasePart") then
@@ -222,9 +246,9 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
 
     local ok = false
     local started = os.clock()
-    local speed = math.min(15.6, (GameConfig.PLAYER_SPEED or 3.6) * S * ((GameConfig.MOVE_GUARD and GameConfig.MOVE_GUARD.margin or 1.3) - 0.05))
     local curPos = hrp.Position
     local targetY = math.max(3.1, targetPos.Y + 3.0)
+    local settleUntil = 0
 
     local noclipConn
     noclipConn = RunService.Stepped:Connect(function()
@@ -264,8 +288,16 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
                 movingLock = false
                 return
             end
-            if (curHrp.Position - curPos).Magnitude > 8 then
+            local speed, burstMode = resolveTweenSpeed()
+            -- Detect server rubberband & brief micro-settle in burst mode instead of looping forever
+            if (curHrp.Position - curPos).Magnitude > 11 then
                 curPos = curHrp.Position
+                if burstMode then
+                    settleUntil = os.clock() + 0.32
+                end
+            end
+            if os.clock() < settleUntil then
+                return
             end
             local deltaXZ = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z)
             local distXZ = deltaXZ.Magnitude
@@ -278,9 +310,14 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
                 movingLock = false
                 return
             end
-            local step = math.min(distXZ, speed * math.min(dt, 0.05))
+            -- Allow short in-room hops inside MOVE_GUARD burst allowance to snap fast cleanly
+            local effSpeed = speed
+            if burstMode and distXZ <= 14 then
+                effSpeed = math.max(speed, 45)
+            end
+            local step = math.min(distXZ, effSpeed * math.min(dt, 0.1))
             local dir = deltaXZ.Unit
-            local nextY = curPos.Y + (targetY - curPos.Y) * math.min(1, dt * 6)
+            local nextY = curPos.Y + (targetY - curPos.Y) * math.min(1, dt * 8)
             curPos = Vector3.new(curPos.X + dir.X * step, math.max(3.1, nextY), curPos.Z + dir.Z * step)
             curHrp.AssemblyLinearVelocity = Vector3.zero
             curHrp.AssemblyAngularVelocity = Vector3.zero
@@ -691,7 +728,7 @@ local function todayIncomeTotal(snap)
 end
 
 -- State flags
-local S_FLAGS = {
+S_FLAGS = {
     kaitunMode = false,
     autoOpen = false,
     autoDayContinue = true,
@@ -759,6 +796,10 @@ local S_FLAGS = {
     fpsCap = 60,
     espLife = false,
     espTasks = false,
+    tweenMode = "Custom Speed (Slider)",
+    tweenSpeed = 28,
+    autoReturnBase = false,
+    desyncEnabled = false,
     walkSpeed = 12.6,
     antiAfk = true,
 }
@@ -1801,7 +1842,7 @@ end
 
 local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v5.2 | Studio UI, Auto-Reserve, Seat & Part Upgrader (+Jual Bekas)",
+    subtitle = "v5.3 | Tween Speed, Physics Desync Base & Smart ROI",
     configuration = {
         folderName = "WarnetopiaHub",
         fileName = "config_v5",
@@ -3989,10 +4030,156 @@ tabPerf:CreateSection({ name = "Visuals (ESP)" })
 tabPerf:CreateToggle({ name = "Rare Card & Gift ESP", flag = "EspLife", value = false, callback = function(v) S_FLAGS.espLife = v end })
 tabPerf:CreateToggle({ name = "Warnet Tasks ESP (Trash / Repair)", flag = "EspTasks", value = false, callback = function(v) S_FLAGS.espTasks = v end })
 
-tabPerf:CreateSection({ name = "Player & Hub" })
+-- Physics Desync (Freeze Server Position at Base) + Operator Desk Helper
+local origPhysicsBw = (type(getfflag) == "function" and pcall(getfflag, "PhysicsSenderMaxBandwidthBps")) and select(2, pcall(getfflag, "PhysicsSenderMaxBandwidthBps")) or "38760"
+local desyncAnchorPart = nil
+local desyncToggleRef = nil
+
+local function getOperatorDeskPos()
+    local lot = getLotModel()
+    local objs = lot and lot:FindFirstChild("Objects")
+    local op = objs and objs:FindFirstChild("operator_desk")
+    if op then return op:GetPivot().Position end
+    local lotId = getLotId()
+    if lotId then
+        return Layout.lotCFrame(lotId).Position + Vector3.new(3 * S, 0, 2.3 * S)
+    end
+    return nil
+end
+
+local function clearDesyncAnchor()
+    if desyncAnchorPart and desyncAnchorPart.Parent then
+        pcall(function() desyncAnchorPart:Destroy() end)
+    end
+    desyncAnchorPart = nil
+end
+
+local function applyDesync(enabled, walkToBaseFirst)
+    S_FLAGS.desyncEnabled = enabled == true
+    if enabled then
+        task.spawn(function()
+            if walkToBaseFirst then
+                local bPos = getOperatorDeskPos()
+                if bPos then
+                    safeWalkTo(bPos, 5, 30, false)
+                    task.wait(0.25)
+                end
+            end
+            if not S_FLAGS.desyncEnabled or not isAlive() then return end
+            if type(getfflag) == "function" then
+                local ok, curBw = pcall(getfflag, "PhysicsSenderMaxBandwidthBps")
+                if ok and curBw and tostring(curBw) ~= "0" then
+                    origPhysicsBw = tostring(curBw)
+                end
+            end
+            local okSet = type(setfflag) == "function" and pcall(setfflag, "PhysicsSenderMaxBandwidthBps", "0")
+            clearDesyncAnchor()
+            local _, hrp = getCharacterParts()
+            if hrp then
+                pcall(function()
+                    local p = Instance.new("Part")
+                    p.Name = "WHUB_DESYNC_ANCHOR"
+                    p.Size = Vector3.new(2.2, 5.2, 1.4)
+                    p.CFrame = hrp.CFrame
+                    p.Anchored = true
+                    p.CanCollide = false
+                    p.CanQuery = false
+                    p.CanTouch = false
+                    p.Material = Enum.Material.ForceField
+                    p.Color = Color3.fromRGB(20, 184, 166)
+                    p.Transparency = 0.45
+                    p.Parent = workspace
+                    desyncAnchorPart = p
+                end)
+            end
+            if okSet then
+                notify("Desync Aktif", "Posisi server dikunci di lokasi ini. Kamu bebas jalan di client.")
+            else
+                notify("Desync", "Executor tidak mendukung setfflag PhysicsSenderMaxBandwidthBps.")
+            end
+        end)
+    else
+        clearDesyncAnchor()
+        if type(setfflag) == "function" then
+            pcall(setfflag, "PhysicsSenderMaxBandwidthBps", tostring(origPhysicsBw or "38760"))
+        end
+    end
+end
+
+onCleanup(function()
+    clearDesyncAnchor()
+    if type(setfflag) == "function" then
+        pcall(setfflag, "PhysicsSenderMaxBandwidthBps", tostring(origPhysicsBw or "38760"))
+    end
+end)
+
+tabPerf:CreateSection({ name = "Tween, Desync & Player" })
+tabPerf:CreateDropdown({
+    name = "Tween Mode (Auto-Walk / Navigasi)",
+    options = { "Custom Speed (Slider)", "Turbo Burst (Anti-Rubberband)", "Safe Anti-Rubberband" },
+    value = "Custom Speed (Slider)",
+    flag = "TweenMode",
+    callback = function(v) S_FLAGS.tweenMode = v end,
+})
+tabPerf:CreateSlider({
+    name = "Tween Speed (Studs/Detik)",
+    description = "Atur kecepatan glide/tween untuk auto-clean, repair, antar order, quest & navigasi kota.",
+    range = { 12, 120 },
+    increment = 2,
+    value = 28,
+    suffix = " st/s",
+    flag = "TweenSpeed",
+    callback = function(v) S_FLAGS.tweenSpeed = v end,
+})
+tabPerf:CreateToggle({
+    name = "Auto Kembali ke Kasir Base Setelah Pergi",
+    description = "Otomatis tween pulang ke meja operator setelah selesai keliling kota/kartu/hadiah.",
+    flag = "AutoReturnBase",
+    value = false,
+    callback = function(v) S_FLAGS.autoReturnBase = v end,
+})
+local desyncWalkFirstOnce = false
+local desyncToggle = tabPerf:CreateToggle({
+    name = "Desync Posisi Server (Kelihatan di Base)",
+    description = "Kunci posisi replikasi server di tempat (muncul marker teal). Pickup/beli kota butuh un-desync.",
+    flag = "DesyncEnabled",
+    value = false,
+    callback = function(v)
+        local walkFirst = desyncWalkFirstOnce
+        desyncWalkFirstOnce = false
+        applyDesync(v, walkFirst)
+    end,
+})
+desyncToggleRef = desyncToggle
+local desyncBtnRow = tabPerf:CreateGroup({ direction = "Horizontal" })
+desyncBtnRow:CreateButton({
+    name = "Desync di Kasir Base",
+    callback = function()
+        desyncWalkFirstOnce = true
+        if desyncToggleRef and desyncToggleRef.Set then
+            pcall(function() desyncToggleRef:Set(true) end)
+        else
+            desyncWalkFirstOnce = false
+            applyDesync(true, true)
+        end
+    end,
+})
+desyncBtnRow:CreateButton({
+    name = "Pulang Kasir & Un-Desync",
+    callback = function()
+        applyDesync(false, false)
+        if desyncToggleRef and desyncToggleRef.Set then
+            pcall(function() desyncToggleRef:Set(false) end)
+        end
+        task.spawn(function()
+            local bPos = getOperatorDeskPos()
+            if bPos then safeWalkTo(bPos, 5, 30, false) end
+        end)
+    end,
+})
 tabPerf:CreateSlider({
     name = "WalkSpeed",
-    description = "Default 12.6. Safe MOVE_GUARD limit is ~16.3.",
+    description = "Kecepatan jalan manual. Batas aman MOVE_GUARD ~16.3 st/s.",
     range = { 10, 40 },
     increment = 0.5,
     value = 12.6,
@@ -4240,7 +4427,7 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v5.2",
+    name = "Warnetopia Hub v5.3",
     text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -5008,6 +5195,14 @@ task.spawn(function()
                 end
             end
 
+            if S_FLAGS.autoReturnBase and not S_FLAGS.desyncEnabled and not movingLock then
+                local bPos = getOperatorDeskPos()
+                local _, hrp = getCharacterParts()
+                if bPos and hrp and (hrp.Position - bPos).Magnitude > 22 then
+                    safeWalkTo(bPos, 6, 30, true)
+                end
+            end
+
             end -- closes `if not busyLot then`
         end
 
@@ -5015,4 +5210,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v5.2", "Auto-Reserve, Seat & Part Upgrader (+Jual Bekas) aktif. RightShift buka Hub.")
+notify("Warnetopia Hub v5.3", "Tween Speed, Physics Desync Base & Auto-Return Base aktif.")
