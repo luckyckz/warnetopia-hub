@@ -315,9 +315,13 @@ local function findPoseForItem(itemId, view)
             for x = z.x0 + 0.25, z.x1 - 0.25, 0.25 do
                 for zc = z.z0 + 0.25, z.z1 - 0.25, 0.25 do
                     for _, r in ipairs(rots) do
-                        local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
-                        if ok then
-                            return { x = x, z = zc, r = r, f = (f > 1) and f or nil }
+                        local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
+                        local k = poseKey(itemId, candPose)
+                        if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
+                            local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
+                            if ok then
+                                return candPose
+                            end
                         end
                     end
                 end
@@ -447,9 +451,17 @@ end)
 
 -- Track failed buys / placements so Smart Progression never gets stuck on one item
 local blockedBuyUntil = {}
+local blockedPoseUntil = {}
 local recentBuyAt = {}
 local lastBuyAttemptId = nil
 local lastBuyAttemptAt = 0
+local lastPlaceKey = nil
+local lastPlaceAt = 0
+
+local function poseKey(itemId, pose)
+    if not pose then return "" end
+    return string.format("%s:%.2f:%.2f:%.2f:%s", tostring(itemId), tonumber(pose.x) or 0, tonumber(pose.z) or 0, tonumber(pose.r) or 0, tostring(pose.p or ""))
+end
 
 local function markBuyAttempt(id)
     lastBuyAttemptId = id
@@ -457,9 +469,25 @@ local function markBuyAttempt(id)
     recentBuyAt[id] = os.clock()
 end
 
+local function markPlaceAttempt(id, pose)
+    lastPlaceKey = poseKey(id, pose)
+    lastPlaceAt = os.clock()
+end
+
 trackConn(Remotes:WaitForChild("Toast").OnClientEvent, function(data)
-    if type(data) == "table" and data.bad and lastBuyAttemptId and (os.clock() - lastBuyAttemptAt < 2.5) then
-        blockedBuyUntil[lastBuyAttemptId] = os.clock() + 45
+    if type(data) == "table" and data.bad then
+        if lastBuyAttemptId and (os.clock() - lastBuyAttemptAt < 2.5) then
+            blockedBuyUntil[lastBuyAttemptId] = os.clock() + 45
+        end
+        if lastPlaceKey and (os.clock() - lastPlaceAt < 2.5) then
+            blockedPoseUntil[lastPlaceKey] = os.clock() + 120
+        end
+    end
+end)
+
+trackConn(Remotes:WaitForChild("PlaceResult").OnClientEvent, function(res)
+    if type(res) == "table" and res.ok == false and lastPlaceKey and (os.clock() - lastPlaceAt < 2.5) then
+        blockedPoseUntil[lastPlaceKey] = os.clock() + 120
     end
 end)
 
@@ -789,6 +817,7 @@ local function runSmartStep(force)
                         local pose = findPoseForItem(itemId, view)
                         if pose then
                             return act("Place floor/wall: " .. item.name, function()
+                                markPlaceAttempt(itemId, pose)
                                 sendAction("place", { item = itemId, pose = pose })
                             end)
                         end
