@@ -272,9 +272,20 @@ local function buildPlaceView()
     }
 end
 
+local blockedPoseUntil = {}
+local noPoseUntil = {}
+
+local function poseKey(itemId, pose)
+    if not pose then return "" end
+    return string.format("%s:%.2f:%.2f:%.2f:%s", tostring(itemId), tonumber(pose.x) or 0, tonumber(pose.z) or 0, tonumber(pose.r) or 0, tostring(pose.p or ""))
+end
+
 local function findPoseForItem(itemId, view)
     local item = Catalog.BY_ID[itemId]
     if not item or not view then return nil end
+    if noPoseUntil[itemId] and os.clock() < noPoseUntil[itemId] then
+        return nil
+    end
 
     -- Socket items (CPU, console, monitor/TV, keyboard, mouse, seat)
     if item.place == "socket" or item.kind == "seat" then
@@ -306,18 +317,24 @@ local function findPoseForItem(itemId, view)
         return nil
     end
 
-    -- Floor items (desks, appliances, bins, arcade, decor)
+    -- Floor items (desks, appliances, bins, arcade, decor) with frame-budget yields
     local rots = { math.pi / 2, -math.pi / 2, 0, math.pi }
+    local checks = 0
     for _, zId in ipairs((getSnap() and getSnap().zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
-            for x = z.x0 + 0.25, z.x1 - 0.25, 0.25 do
-                for zc = z.z0 + 0.25, z.z1 - 0.25, 0.25 do
+            for x = z.x0 + 0.5, z.x1 - 0.5, 0.5 do
+                for zc = z.z0 + 0.5, z.z1 - 0.5, 0.5 do
                     for _, r in ipairs(rots) do
                         local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
                         local k = poseKey(itemId, candPose)
                         if not (blockedPoseUntil[k] and os.clock() < blockedPoseUntil[k]) then
+                            checks += 1
+                            if checks % 40 == 0 then
+                                task.wait()
+                                if not isAlive() then return nil end
+                            end
                             local ok = PlaceLogic.validate(itemId, { x = x, z = zc, r = r, f = f }, view)
                             if ok then
                                 return candPose
@@ -328,6 +345,7 @@ local function findPoseForItem(itemId, view)
             end
         end
     end
+    noPoseUntil[itemId] = os.clock() + 5
     return nil
 end
 
@@ -398,7 +416,11 @@ local function notify(title, content)
 end
 
 -- Keep Rayfield Gen2 window inside viewport so it never sticks off-screen
+local cachedRayfieldFrame = nil
 local function getRayfieldFrame()
+    if cachedRayfieldFrame and cachedRayfieldFrame.Parent then
+        return cachedRayfieldFrame
+    end
     if setthreadidentity then pcall(setthreadidentity, 8) end
     local ok, res = pcall(function()
         local hui = (gethui and gethui()) or game:GetService("CoreGui")
@@ -413,6 +435,9 @@ local function getRayfieldFrame()
         end
         return nil
     end)
+    if ok and res then
+        cachedRayfieldFrame = res
+    end
     return ok and res or nil
 end
 
@@ -451,17 +476,11 @@ end)
 
 -- Track failed buys / placements so Smart Progression never gets stuck on one item
 local blockedBuyUntil = {}
-local blockedPoseUntil = {}
 local recentBuyAt = {}
 local lastBuyAttemptId = nil
 local lastBuyAttemptAt = 0
 local lastPlaceKey = nil
 local lastPlaceAt = 0
-
-local function poseKey(itemId, pose)
-    if not pose then return "" end
-    return string.format("%s:%.2f:%.2f:%.2f:%s", tostring(itemId), tonumber(pose.x) or 0, tonumber(pose.z) or 0, tonumber(pose.r) or 0, tostring(pose.p or ""))
-end
 
 local function markBuyAttempt(id)
     lastBuyAttemptId = id
@@ -1353,19 +1372,29 @@ trackConn(LocalPlayer.Idled, function()
     end
 end)
 
--- WalkSpeed & Instant Prompt Enforcer
+-- WalkSpeed & Event-Driven Instant Prompt Enforcer
+trackConn(workspace.DescendantAdded, function(d)
+    if S_FLAGS.instantPrompt and d:IsA("ProximityPrompt") and d.HoldDuration ~= 0 then
+        d.HoldDuration = 0
+    end
+end)
+
+local lastInstantApply = false
 task.spawn(function()
     while isAlive() do
         local _, _, hum = getCharacterParts()
         if hum and not movingLock and math.abs(hum.WalkSpeed - S_FLAGS.walkSpeed) > 0.2 then
             hum.WalkSpeed = S_FLAGS.walkSpeed
         end
-        if S_FLAGS.instantPrompt then
+        if S_FLAGS.instantPrompt and not lastInstantApply then
+            lastInstantApply = true
             for _, d in ipairs(workspace:GetDescendants()) do
                 if d:IsA("ProximityPrompt") and d.HoldDuration ~= 0 then
                     d.HoldDuration = 0
                 end
             end
+        elseif not S_FLAGS.instantPrompt then
+            lastInstantApply = false
         end
         task.wait(0.4)
     end
