@@ -813,20 +813,28 @@ local function runSmartStep(force)
         return finish(true)
     end
 
-    -- 0. Anti-Boncos: Fire unprofitable staff if cash is threatened or AutoFarm covers them
+    local function saving(label, needCost)
+        lastSmartAction = os.clock()
+        pcall(function()
+            smartLogText:Set(string.format("Saving for: %s (%s / %s)", label, fmtMoney(spendable), fmtMoney(needCost)))
+        end)
+        return finish(false)
+    end
+
+    -- 0. Anti-Boncos: Fire unprofitable/redundant staff
     if S_FLAGS.autoFireUnprofitable and snap.staff and #snap.staff > 0 then
         local salaries = snap.bills and snap.bills.salaries or 0
         local bleeding = (money < reserve and salaries > 0) or (salaries > income and bills > money * 0.6)
         for _, st in ipairs(snap.staff) do
             if bleeding or not isStaffUseful(st.role) then
-                return act("Fire redundant/unprofitable staff: " .. st.name .. " (" .. st.role .. ")", function()
+                return act("Fire redundant staff: " .. st.name .. " (" .. st.role .. ")", function()
                     sendAction("fire", { uid = st.uid })
                 end)
             end
         end
     end
 
-    -- 1. Place items already in inventory (Free immediate revenue!)
+    -- 1. Place & swap items already in inventory (FREE immediate upgrades/revenue)
     if S_FLAGS.smartPlaceInv and snap.inventory then
         for itemId, qty in pairs(snap.inventory) do
             if qty > 0 then
@@ -895,7 +903,22 @@ local function runSmartStep(force)
         end
     end
 
-    -- 2. Complete any incomplete stations first (dead assets -> active revenue!)
+    -- 1b. Sell leftover obsolete/unused common parts if enabled (clears bag & recovers cash)
+    if S_FLAGS.smartSellJunk and snap.inventory then
+        for itemId, qty in pairs(snap.inventory) do
+            if qty > 0 then
+                local item = Catalog.BY_ID[itemId]
+                local recent = recentBuyAt[itemId] and (os.clock() - recentBuyAt[itemId] < 6)
+                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) and not recent then
+                    return act("Sell unused bag item: " .. item.name .. " x" .. qty, function()
+                        sendAction("sellBag", { id = itemId, qty = qty })
+                    end)
+                end
+            end
+        end
+    end
+
+    -- 2. Complete any incomplete stations immediately (pick BEST unlocked affordable, or fallback to starter)
     if S_FLAGS.smartComplete then
         for _, rec in pairs(view.objects) do
             local def = Catalog.BY_ID[rec.id]
@@ -908,14 +931,15 @@ local function runSmartStep(force)
                     local sockName = Catalog.SOCKET_OF_KIND[nk]
                     if sockName and not PlaceLogic.childOf(rec, sockName, view) then
                         local candidates = getUnlockedByKind(nk, level, snap)
-                        -- Pick affordable item (prefer best affordable)
                         for _, cand in ipairs(candidates) do
                             local okSocket = PlaceLogic.socket(cand, rec, view)
-                            if okSocket and okSocket.ok and spendable >= cand.price then
-                                return act("Complete Desk: buy " .. cand.name, function()
-                                    markBuyAttempt(cand.id)
-                                    sendAction("buy", { id = cand.id })
-                                end)
+                            if okSocket and okSocket.ok then
+                                if spendable >= cand.price then
+                                    return act("Complete Desk: buy " .. cand.name, function()
+                                        markBuyAttempt(cand.id)
+                                        sendAction("buy", { id = cand.id })
+                                    end)
+                                end
                             end
                         end
                     end
@@ -924,115 +948,111 @@ local function runSmartStep(force)
         end
     end
 
-    -- 3. Upgrade Internet ONLY when capacity actually tight
-    if S_FLAGS.smartInternet and snap.internet then
-        local activePcs = 0
-        for _, st in ipairs(snap.stations or {}) do
-            if st.complete and st.mode == "pc" then activePcs += 1 end
-        end
-        local curPlan = Content.PLAN_BY_ID[snap.internet]
-        local curCap = curPlan and curPlan.cap or 4
-        if activePcs >= curCap or (snap.busyPc and snap.busyPc >= curCap) then
-            for _, plan in ipairs(Content.INTERNET_PLANS) do
-                if plan.cap > curCap and level >= (plan.level or 1) and spendable >= (plan.install or 0) then
-                    if (not plan.floor or (GameConfig.floorOpen(plan.floor) and (plan.floor ~= 2 or view.owned.F))) then
+    -- Precompute counts & capacities for Goal-Directed Planner
+    local placedCounts = {}
+    local deskCount = 0
+    for _, rec in pairs(view.objects) do
+        placedCounts[rec.id] = (placedCounts[rec.id] or 0) + 1
+        local def = Catalog.BY_ID[rec.id]
+        if def and def.kind == "desk" then deskCount += 1 end
+    end
+    local activePcs = 0
+    for _, st in ipairs(snap.stations or {}) do
+        if st.complete and st.mode == "pc" then activePcs += 1 end
+    end
+    local curPlan = Content.PLAN_BY_ID[snap.internet]
+    local curCap = curPlan and curPlan.cap or 4
+
+    -- 3. GOAL: Upgrade Internet if PC count >= capacity (prevents lag & unlocks expansion!)
+    if S_FLAGS.smartInternet and snap.internet and (activePcs >= curCap or (snap.busyPc and snap.busyPc >= curCap)) then
+        for _, plan in ipairs(Content.INTERNET_PLANS) do
+            if plan.cap > curCap and level >= (plan.level or 1) then
+                if (not plan.floor or (GameConfig.floorOpen(plan.floor) and (plan.floor ~= 2 or view.owned.F))) then
+                    if spendable >= (plan.install or 0) then
                         return act("Upgrade Internet -> " .. plan.name, function()
                             sendAction("plan", { id = plan.id })
                         end)
+                    else
+                        return saving("Internet " .. plan.name, plan.install or 0)
                     end
                 end
             end
         end
     end
 
-    -- 4. Mission-guided & Star-boost priorities when enabled
+    -- 4. GOAL: Trash Bin (50k) & AC 1 PK (1.2M, Lv 3+) — eliminates whyTrash & whyHot!
+    if S_FLAGS.smartAppliances then
+        if (placedCounts.trash_bin or 0) == 0 and (snap.inventory.trash_bin or 0) == 0 then
+            local bin = Catalog.BY_ID.trash_bin
+            if bin and isOsShopBuyable("trash_bin", bin, snap) and findPoseForItem("trash_bin", view) then
+                if spendable >= bin.price then
+                    return act("Buy Trash Bin", function()
+                        markBuyAttempt("trash_bin")
+                        sendAction("buy", { id = "trash_bin" })
+                    end)
+                else
+                    return saving(bin.name, bin.price)
+                end
+            end
+        end
+
+        if level >= 3 and (placedCounts.ac_unit or 0) == 0 and (snap.inventory.ac_unit or 0) == 0 then
+            local ac = Catalog.BY_ID.ac_unit
+            if ac and isOsShopBuyable("ac_unit", ac, snap) and findPoseForItem("ac_unit", view) then
+                if spendable >= ac.price then
+                    return act("Buy AC 1 PK (Fixes hot room & raises stars!)", function()
+                        markBuyAttempt("ac_unit")
+                        sendAction("buy", { id = "ac_unit" })
+                    end)
+                else
+                    return saving(ac.name .. " (Fixes angry ratings)", ac.price)
+                end
+            end
+        end
+    end
+
+    -- 5. GOAL: Mission m9 (console) / m12 (PC Sultan)
     if (S_FLAGS.autoMissions or S_FLAGS.kaitunMode) and snap.mission then
         local mid = snap.mission.id
         if mid == "m9" then
-            -- Mission m9: "Pasang stasiun konsol"
             local hasConsole = false
             for _, st in ipairs(snap.stations or {}) do
                 if st.mode == "console" then hasConsole = true break end
             end
             if not hasConsole then
-                local desks = getUnlockedByKind("desk", level, snap)
-                local cDesk = nil
-                for _, d in ipairs(desks) do
-                    if d.consoleOnly then cDesk = d break end
-                end
-                cDesk = cDesk or Catalog.BY_ID.desk_basic
-                if cDesk and spendable >= cDesk.price + 200000 and findPoseForItem(cDesk.id, view) then
-                    return act("Mission m9: buy console desk " .. cDesk.name, function()
-                        markBuyAttempt(cDesk.id)
-                        sendAction("buy", { id = cDesk.id })
-                    end)
-                end
-            end
-        elseif mid == "m12" then
-            -- Mission m12: "Beli PC Sultan"
-            local ultra = Catalog.BY_ID.case_ultra
-            if ultra and level >= (ultra.level or 8) and spendable >= ultra.price and isOsShopBuyable("case_ultra", ultra, snap) then
-                return act("Mission m12: buy PC Sultan!", function()
-                    markBuyAttempt("case_ultra")
-                    sendAction("buy", { id = "case_ultra" })
-                end)
-            end
-        end
-    end
-
-    -- 5. Essential Profit Facilities (trash_bin -> snack_rack -> arcade -> ac_unit -> fridge -> stove -> coffee)
-    if S_FLAGS.smartAppliances then
-        local placedCounts = {}
-        for _, rec in pairs(view.objects) do
-            placedCounts[rec.id] = (placedCounts[rec.id] or 0) + 1
-        end
-        local priorityIds = (S_FLAGS.autoStars or S_FLAGS.kaitunMode or S_FLAGS.smartMode == "Max Stars (4-5★)")
-            and { "trash_bin", "ac_unit", "snack_rack", "arcade", "fridge", "stove", "coffee_machine" }
-            or { "trash_bin", "snack_rack", "arcade", "fridge", "ac_unit", "stove", "coffee_machine" }
-        for _, id in ipairs(priorityIds) do
-            local item = Catalog.BY_ID[id]
-            if item and isOsShopBuyable(id, item, snap) and (placedCounts[id] or 0) == 0 and (snap.inventory[id] or 0) == 0 and level >= (item.level or 1) and spendable >= item.price then
-                if findPoseForItem(id, view) then
-                    return act("Buy Facility: " .. item.name, function()
-                        markBuyAttempt(id)
-                        sendAction("buy", { id = id })
-                    end)
-                end
-            end
-        end
-    end
-
-    -- 6. Star-Booster Decor when Auto Reach Stars is on and rep < targetStars
-    if (S_FLAGS.autoStars or S_FLAGS.kaitunMode or S_FLAGS.smartMode == "Max Stars (4-5★)") and (snap.rep or 0) < S_FLAGS.targetStars then
-        local decoCount = 0
-        for _, rec in pairs(view.objects) do
-            local d = Catalog.BY_ID[rec.id]
-            if d and d.kind == "decor" then decoCount += 1 end
-        end
-        if decoCount < 10 then
-            local decos = getUnlockedByKind("decor", level, snap)
-            local bestDeco = nil
-            for _, d in ipairs(decos) do
-                if (d.deco or 0) > 0 and d.cat ~= "home" and spendable >= d.price and findPoseForItem(d.id, view) then
-                    local ratio = (d.deco or 0) / d.price
-                    if not bestDeco or ratio > bestDeco.ratio then
-                        bestDeco = { item = d, ratio = ratio }
+                local cDesk = Catalog.BY_ID.desk_console or Catalog.BY_ID.desk_basic
+                if cDesk and isOsShopBuyable(cDesk.id, cDesk, snap) and findPoseForItem(cDesk.id, view) then
+                    if spendable >= cDesk.price + 200000 then
+                        return act("Mission m9: buy console desk " .. cDesk.name, function()
+                            markBuyAttempt(cDesk.id)
+                            sendAction("buy", { id = cDesk.id })
+                        end)
+                    else
+                        return saving("Mission m9 Console Setup", cDesk.price + 200000)
                     end
                 end
             end
-            if bestDeco then
-                return act("Star Boost Decor: " .. bestDeco.item.name .. " (+" .. tostring(bestDeco.item.deco) .. " deco)", function()
-                    markBuyAttempt(bestDeco.item.id)
-                    sendAction("buy", { id = bestDeco.item.id })
-                end)
+        elseif mid == "m12" then
+            local ultra = Catalog.BY_ID.case_ultra
+            if ultra and level >= (ultra.level or 8) and isOsShopBuyable("case_ultra", ultra, snap) then
+                if spendable >= ultra.price then
+                    return act("Mission m12: buy PC Sultan!", function()
+                        markBuyAttempt("case_ultra")
+                        sendAction("buy", { id = "case_ultra" })
+                    end)
+                else
+                    return saving("Mission m12: PC Sultan", ultra.price)
+                end
             end
         end
     end
 
-    -- 7. Expand Rooms early if "Fast Expand" or all floor space near full
+    -- 6. GOAL: Expand Rooms when current rooms are full OR in Fast Expand mode
+    local hasDeskSpace = S_FLAGS.smartExpandDesks and findPoseForItem("desk_basic", view) ~= nil
     if S_FLAGS.smartExpandRooms then
+        local nextRoom = nil
         for _, z in ipairs(Content.ZONES) do
-            if not view.owned[z.id] and (z.price or 0) > 0 and level >= (z.level or 1) and spendable >= z.price then
+            if not view.owned[z.id] and (z.price or 0) > 0 and level >= (z.level or 1) and GameConfig.floorOpen(z.floor or 1) then
                 local canBuy = false
                 if z.needs then
                     canBuy = true
@@ -1044,72 +1064,158 @@ local function runSmartStep(force)
                         if view.owned[adjId] then canBuy = true break end
                     end
                 end
-                if canBuy and GameConfig.floorOpen(z.floor or 1) then
-                    return act("Expand Room: " .. (z.buyName or z.name), function()
-                        sendAction("buyRoom", { zone = z.id })
+                if canBuy then
+                    nextRoom = z
+                    break
+                end
+            end
+        end
+        if nextRoom then
+            local wantRoomNow = (not hasDeskSpace)
+                or (S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" and deskCount >= 6)
+                or (spendable >= nextRoom.price)
+            if wantRoomNow then
+                if spendable >= nextRoom.price then
+                    return act("Expand Room: " .. (nextRoom.buyName or nextRoom.name), function()
+                        sendAction("buyRoom", { zone = nextRoom.id })
                     end)
+                else
+                    return saving("Room: " .. (nextRoom.buyName or nextRoom.name), nextRoom.price)
                 end
             end
         end
     end
 
-    -- 8. Expand Desks (New stations multiply revenue!)
-    if S_FLAGS.smartExpandDesks then
-        local deskAnchor = Catalog.BY_ID.desk_basic
-        if deskAnchor and spendable >= deskAnchor.price + 245000 and findPoseForItem("desk_basic", view) then
-            local desks = getUnlockedByKind("desk", level, snap)
-            local chosen = deskAnchor
-            if S_FLAGS.smartMode == "Max Stars (4-5★)" then
-                for _, d in ipairs(desks) do
-                    if not d.consoleOnly and spendable >= d.price + 245000 then
-                        chosen = d
-                        break
-                    end
+    -- 7. GOAL: Expand New Stations (Auto Perbesar) up to Internet Cap
+    if S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap then
+        local desks = getUnlockedByKind("desk", level, snap)
+        local chosenDesk = Catalog.BY_ID.desk_basic
+        if S_FLAGS.smartMode == "Max Stars (4-5★)" then
+            for _, d in ipairs(desks) do
+                if not d.consoleOnly and isOsShopBuyable(d.id, d, snap) then
+                    chosenDesk = d
+                    break
                 end
             end
-            return act("Expand Station: buy " .. chosen.name, function()
-                markBuyAttempt(chosen.id)
-                sendAction("buy", { id = chosen.id })
-            end)
+        end
+        if chosenDesk then
+            -- Budget for desk + starter/mid setup so desk goes active right away
+            local needTotal = chosenDesk.price + 245000
+            if spendable >= needTotal then
+                return act("Expand Station: buy " .. chosenDesk.name, function()
+                    markBuyAttempt(chosenDesk.id)
+                    sendAction("buy", { id = chosenDesk.id })
+                end)
+            elseif S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" or deskCount < 7 then
+                return saving("New Station (" .. chosenDesk.name .. ")", needTotal)
+            end
         end
     end
 
-    -- 9. Upgrade Hardware on existing stations (ROI priority: CPU/Console > Display > Seat > Keyboard > Mouse)
+    -- 8. GOAL: Upgrade Stations to BEST Unlocked Tier (NEVER buy obsolete old tiers!)
     if S_FLAGS.smartUpgrade then
+        -- Best-in-slot per kind at current player level
+        local bestPerKind = {}
         local kindPriority = { unit_pc = 1, unit_console = 1, display = 2, seat = 3, keyboard = 4, mouse = 5 }
-        local bestUpgrade = nil
+        for k, _ in pairs(kindPriority) do
+            local list = getUnlockedByKind(k, level, snap)
+            bestPerKind[k] = list[1] -- STRICTLY highest unlocked tier!
+        end
+
+        local bestGoal = nil
         for _, rec in pairs(view.objects) do
             if rec.p and not view.busy[rec.p] then
                 local cur = Catalog.BY_ID[rec.id]
                 local prio = cur and kindPriority[cur.kind]
-                if prio then
-                    local candidates = getUnlockedByKind(cur.kind, level, snap)
-                    for _, cand in ipairs(candidates) do
-                        if itemScore(cand) > itemScore(cur) and spendable >= cand.price then
-                            local desk = view.objects[rec.p]
-                            local mode = desk and PlaceLogic.stationMode(desk, view)
-                            local okMode = not (mode == "pc" and cand.tvOnly) and not (mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse"))
-                            if okMode then
-                                if not bestUpgrade
-                                    or prio < bestUpgrade.prio
-                                    or (prio == bestUpgrade.prio and cand.price < bestUpgrade.cand.price) then
-                                    bestUpgrade = { rec = rec, cur = cur, cand = cand, prio = prio }
-                                end
-                            end
+                local topCand = cur and bestPerKind[cur.kind]
+                if prio and topCand and itemScore(topCand) > itemScore(cur) then
+                    -- Respect console vs pc desk compatibility
+                    local desk = view.objects[rec.p]
+                    local mode = desk and PlaceLogic.stationMode(desk, view)
+                    local cand = topCand
+                    if mode == "pc" and cand.tvOnly then
+                        -- Pick best non-tvOnly display
+                        for _, alt in ipairs(getUnlockedByKind("display", level, snap)) do
+                            if not alt.tvOnly then cand = alt break end
+                        end
+                    elseif mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse") then
+                        cand = nil
+                    end
+                    if cand and itemScore(cand) > itemScore(cur) then
+                        -- Pick cheapest BEST-IN-SLOT goal first (e.g. Mouse Gaming -> Keyboard RGB -> Monitor LED -> Chair Gaming -> PC Gaming RGB)
+                        if not bestGoal
+                            or cand.price < bestGoal.cand.price
+                            or (cand.price == bestGoal.cand.price and itemScore(cur) < itemScore(bestGoal.cur)) then
+                            bestGoal = { rec = rec, cur = cur, cand = cand, prio = prio }
                         end
                     end
                 end
             end
         end
-        if bestUpgrade then
-            return act("Upgrade ROI: " .. bestUpgrade.cur.name .. " -> " .. bestUpgrade.cand.name, function()
-                markBuyAttempt(bestUpgrade.cand.id)
-                sendAction("buy", { id = bestUpgrade.cand.id })
-            end)
+
+        if bestGoal then
+            if spendable >= bestGoal.cand.price then
+                return act("Best-Tier Upgrade: " .. bestGoal.cur.name .. " -> " .. bestGoal.cand.name, function()
+                    markBuyAttempt(bestGoal.cand.id)
+                    sendAction("buy", { id = bestGoal.cand.id })
+                end)
+            else
+                return saving("Best Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
+            end
         end
     end
 
-    -- 10. Buy Game Licenses ONLY if tier matches & cash comfortably exceeds cost
+    -- 9. GOAL: Profit & Star Facilities (snack_rack, stove, fridge, coffee_machine, vending, arcade)
+    if S_FLAGS.smartAppliances then
+        for _, id in ipairs({ "snack_rack", "stove", "fridge", "coffee_machine", "vending", "arcade" }) do
+            local item = Catalog.BY_ID[id]
+            if item and isOsShopBuyable(id, item, snap) and (placedCounts[id] or 0) == 0 and (snap.inventory[id] or 0) == 0 and level >= (item.level or 1) then
+                if findPoseForItem(id, view) then
+                    if spendable >= item.price then
+                        return act("Buy Facility: " .. item.name, function()
+                            markBuyAttempt(id)
+                            sendAction("buy", { id = id })
+                        end)
+                    else
+                        return saving("Facility: " .. item.name, item.price)
+                    end
+                end
+            end
+        end
+    end
+
+    -- 10. Star Decor Boost when rating < Target Stars
+    if (S_FLAGS.autoStars or S_FLAGS.kaitunMode or S_FLAGS.smartMode == "Max Stars (4-5★)") and (snap.rep or 0) < S_FLAGS.targetStars then
+        local decoCount = 0
+        for _, rec in pairs(view.objects) do
+            local d = Catalog.BY_ID[rec.id]
+            if d and d.kind == "decor" then decoCount += 1 end
+        end
+        if decoCount < 12 then
+            local decos = getUnlockedByKind("decor", level, snap)
+            local bestDeco = nil
+            for _, d in ipairs(decos) do
+                if (d.deco or 0) > 0 and d.cat ~= "home" and findPoseForItem(d.id, view) then
+                    local ratio = (d.deco or 0) / d.price
+                    if not bestDeco or ratio > bestDeco.ratio then
+                        bestDeco = { item = d, ratio = ratio }
+                    end
+                end
+            end
+            if bestDeco then
+                if spendable >= bestDeco.item.price then
+                    return act("Star Decor: " .. bestDeco.item.name, function()
+                        markBuyAttempt(bestDeco.item.id)
+                        sendAction("buy", { id = bestDeco.item.id })
+                    end)
+                else
+                    return saving("Star Decor: " .. bestDeco.item.name, bestDeco.item.price)
+                end
+            end
+        end
+    end
+
+    -- 11. Game Licenses (tier-matched, only after hardware/facility goals)
     if S_FLAGS.smartLicenses then
         local ownedLic = {}
         for _, id in ipairs(snap.licenses or {}) do ownedLic[id] = true end
@@ -1117,7 +1223,7 @@ local function runSmartStep(force)
         local bestGame = nil
         for _, g in ipairs(Content.GAMES) do
             local tierOk = (g.minTier or 1) <= (bestBest[g.platform] or 1)
-            if not ownedLic[g.id] and tierOk and level >= (g.level or 1) and spendable >= (g.price or 0) * 1.3 then
+            if not ownedLic[g.id] and tierOk and level >= (g.level or 1) and spendable >= (g.price or 0) then
                 if not bestGame or (g.pop or 0) > (bestGame.pop or 0) or ((g.pop == bestGame.pop) and g.price < bestGame.price) then
                     bestGame = g
                 end
@@ -1130,7 +1236,7 @@ local function runSmartStep(force)
         end
     end
 
-    -- 11. Hire Staff (ONLY when profitable & not redundant!)
+    -- 12. Hire Staff (ONLY when strictly profitable & not redundant)
     if S_FLAGS.smartStaff then
         local roleCounts = {}
         for _, st in ipairs(snap.staff or {}) do
@@ -1141,23 +1247,8 @@ local function runSmartStep(force)
                 local newBills = bills + (role.salary or 0)
                 local safeProfit = (not S_FLAGS.strictSalaryGuard) or (income >= newBills * 2.5 and money >= 500000 + reserve)
                 if safeProfit and spendable >= (role.hireCost or 0) then
-                    return act("Hire Staff (Profitable): " .. role.name, function()
+                    return act("Hire Staff: " .. role.name, function()
                         sendAction("hire", { role = role.id })
-                    end)
-                end
-            end
-        end
-    end
-
-    -- 12. Sell unused common parts from bag
-    if S_FLAGS.smartSellJunk and snap.inventory then
-        for itemId, qty in pairs(snap.inventory) do
-            if qty > 0 then
-                local item = Catalog.BY_ID[itemId]
-                local recent = recentBuyAt[itemId] and (os.clock() - recentBuyAt[itemId] < 6)
-                if item and item.price and item.price > 0 and item.place ~= "stock" and not item.rarity and not item.secret and not item.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(itemId)) and not recent then
-                    return act("Sell Bag Item: " .. item.name .. " x" .. qty, function()
-                        sendAction("sellBag", { id = itemId, qty = qty })
                     end)
                 end
             end
@@ -1762,8 +1853,24 @@ task.spawn(function()
 
                 local planName = (Content.PLAN_BY_ID[snap.internet] and Content.PLAN_BY_ID[snap.internet].name) or tostring(snap.internet)
                 local missionTxt = snap.mission and snap.mission.text or "All missions done!"
+                local issues = {}
+                local hasAc = false
+                local lotM = getLotModel()
+                if lotM and lotM:FindFirstChild("Objects") then
+                    for _, o in ipairs(lotM.Objects:GetChildren()) do
+                        if o.Name == "ac_unit" then hasAc = true break end
+                    end
+                end
+                if (snap.level or 1) >= 3 and not hasAc then table.insert(issues, "No AC!") end
+                local curP = Content.PLAN_BY_ID[snap.internet]
+                if curP and (snap.busyPc or 0) >= curP.cap then table.insert(issues, "Internet Full!") end
+                for _, st in ipairs(snap.stations or {}) do
+                    if st.broken then table.insert(issues, "Broken St." .. tostring(st.num)) break end
+                end
+                local diagTxt = (#issues > 0) and table.concat(issues, ", ") or "Optimal"
+
                 statusText:Set(string.format(
-                    "Shop: %s | Plan: %s | Zones: %s\nQueue: %d | Orders: %d | Staff: %d (Salaries: %s/d)\nMission: %s",
+                    "Shop: %s | Plan: %s | Zones: %s\nQueue: %d | Orders: %d | Staff: %d (%s/d)\nRating Health: %s\nMission: %s",
                     snap.open and "OPEN" or "CLOSED",
                     planName,
                     table.concat(snap.zones or { "A" }, ", "),
@@ -1771,6 +1878,7 @@ task.spawn(function()
                     #(snap.orders or {}),
                     #(snap.staff or {}),
                     fmtMoney(snap.bills and snap.bills.salaries or 0),
+                    diagTxt,
                     missionTxt
                 ))
 
@@ -1796,19 +1904,20 @@ task.spawn(function()
             end
 
             if (S_FLAGS.autoServeQueue or kOn) and snap.queue and #snap.queue > 0 then
-                local hasFree = false
+                local freeCount = 0
                 for _, st in ipairs(snap.stations or {}) do
                     if st.complete and not st.broken and not st.busy then
-                        hasFree = true
-                        break
+                        freeCount += 1
                     end
                 end
-                if hasFree then
+                if freeCount > 0 then
+                    local assigned = 0
                     for _, cust in ipairs(snap.queue) do
                         if cust and cust.id then
                             sendAction("assign", { desk = "auto", id = cust.id })
                             sendAction("serveQueued", { id = cust.id })
-                            break
+                            assigned += 1
+                            if assigned >= freeCount then break end
                         end
                     end
                 end
@@ -1871,69 +1980,84 @@ task.spawn(function()
     end
 end)
 
--- Dedicated World-Walking Worker (Lot Clean/Repair/Cook, Mission Store Visits, Town Quests/Cards/Gifts)
+-- Dedicated World-Walking Worker (Lot Maintenance ALWAYS takes priority over Town runs)
+local function doLotMaintenance(snap)
+    local kOn = S_FLAGS.kaitunMode
+    local lot = getLotModel()
+    if not lot then return false end
+    local didWork = false
+    local objs = lot:FindFirstChild("Objects")
+    if objs then
+        for _, o in ipairs(objs:GetChildren()) do
+            if not isAlive() then break end
+            if (S_FLAGS.autoClean or kOn) and string.sub(o.Name, 1, 6) == "trash_" then
+                local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if p and p.Enabled then
+                    triggerPrompt(p, true)
+                    didWork = true
+                end
+            end
+            if S_FLAGS.autoRepair or kOn then
+                local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                if p and p.Enabled and (string.find(p.ActionText or "", "Perbaiki", 1, true) or string.find(p.ObjectText or "", "Perbaiki", 1, true)) then
+                    triggerPrompt(p, true)
+                    didWork = true
+                end
+            end
+        end
+    end
+
+    if (S_FLAGS.autoCookDeliver or kOn) and snap.orders and #snap.orders > 0 then
+        local ord = snap.orders[1]
+        local foodDef = ord and Content.FOODS[ord.food]
+        if foodDef then
+            didWork = true
+            if not snap.holding then
+                local targetPrompt, isCook = nil, false
+                if objs then
+                    for _, o in ipairs(objs:GetChildren()) do
+                        local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p and p.Enabled then
+                            local actTxt = (p.ActionText or "") .. " " .. (p.ObjectText or "")
+                            if string.find(actTxt, "Ambil", 1, true) then
+                                targetPrompt = p
+                                isCook = false
+                                break
+                            elseif o.Name == foodDef.appliance and (string.find(actTxt, "Buat", 1, true) or string.find(actTxt, foodDef.name, 1, true)) then
+                                targetPrompt = p
+                                isCook = true
+                            end
+                        end
+                    end
+                end
+                if targetPrompt and triggerPrompt(targetPrompt, true) and isCook then
+                    task.wait(math.min(6, (foodDef.prep or 1.5) + 0.5))
+                end
+            else
+                local people = lot:FindFirstChild("People")
+                if people then
+                    for _, npc in ipairs(people:GetChildren()) do
+                        local p = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p and p.Enabled and (string.find(p.ActionText or "", "Antar", 1, true) or string.find(p.ObjectText or "", "Antar", 1, true)) then
+                            triggerPrompt(p, true)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return didWork
+end
+
 task.spawn(function()
     while isAlive() do
         local snap = getSnap()
         if snap then
             local kOn = S_FLAGS.kaitunMode
-            local lot = getLotModel()
-            if lot then
-                local objs = lot:FindFirstChild("Objects")
-                if objs then
-                    for _, o in ipairs(objs:GetChildren()) do
-                        if not isAlive() then break end
-                        if (S_FLAGS.autoClean or kOn) and string.sub(o.Name, 1, 6) == "trash_" then
-                            local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
-                            if p and p.Enabled then triggerPrompt(p, true) end
-                        end
-                        if S_FLAGS.autoRepair or kOn then
-                            local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
-                            if p and p.Enabled and (string.find(p.ActionText or "", "Perbaiki", 1, true) or string.find(p.ObjectText or "", "Perbaiki", 1, true)) then
-                                triggerPrompt(p, true)
-                            end
-                        end
-                    end
-                end
-
-                if (S_FLAGS.autoCookDeliver or kOn) and snap.orders and #snap.orders > 0 then
-                    local ord = snap.orders[1]
-                    local foodDef = ord and Content.FOODS[ord.food]
-                    if foodDef then
-                        if not snap.holding then
-                            local targetPrompt = nil
-                            if objs then
-                                for _, o in ipairs(objs:GetChildren()) do
-                                    local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                    if p and p.Enabled then
-                                        local actTxt = (p.ActionText or "") .. " " .. (p.ObjectText or "")
-                                        if string.find(actTxt, "Ambil", 1, true) then
-                                            targetPrompt = p
-                                            break
-                                        elseif o.Name == foodDef.appliance and (string.find(actTxt, "Buat", 1, true) or string.find(actTxt, foodDef.name, 1, true)) then
-                                            targetPrompt = p
-                                        end
-                                    end
-                                end
-                            end
-                            if targetPrompt then triggerPrompt(targetPrompt, true) end
-                        else
-                            local people = lot:FindFirstChild("People")
-                            if people then
-                                for _, npc in ipairs(people:GetChildren()) do
-                                    local p = npc:FindFirstChildWhichIsA("ProximityPrompt", true)
-                                    if p and p.Enabled and (string.find(p.ActionText or "", "Antar", 1, true) or string.find(p.ObjectText or "", "Antar", 1, true)) then
-                                        triggerPrompt(p, true)
-                                        break
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-
-            -- Mission m13 ("Kunjungi Toko Komputer Jaya") & m14 ("Kunjungi kelima toko kota")
+            local busyLot = doLotMaintenance(snap)
+            if not busyLot then
+                -- Mission m13 ("Kunjungi Toko Komputer Jaya") & m14 ("Kunjungi kelima toko kota")
             if (S_FLAGS.autoMissions or kOn) and snap.mission then
                 local mid = snap.mission.id
                 if mid == "m13" and not missionVisitedStores.computer then
@@ -2048,6 +2172,7 @@ task.spawn(function()
                     end
                 end
             end
+            end -- closes `if not busyLot then`
         end
 
         task.wait(0.4)
