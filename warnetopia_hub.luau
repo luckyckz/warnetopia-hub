@@ -1661,7 +1661,16 @@ local function createStudioWindow(opts)
             if flag and not dOpts.forgetState and type(savedCfg[flag]) == "string" and dOpts.callback then
                 task.defer(pcall, dOpts.callback, cur)
             end
-            return { Set = function(_, v) cur = v selLbl.Text = tostring(v) end }
+            return {
+                Set = function(_, v)
+                    cur = v
+                    selLbl.Text = tostring(v)
+                    if flag and not dOpts.forgetState then
+                        flagValues[flag] = v
+                        saveConfig()
+                    end
+                end,
+            }
         end
 
         function api:CreateInput(iOpts)
@@ -1768,7 +1777,11 @@ local function createStudioWindow(opts)
                     if #lines > maxL then table.remove(lines, 1) end
                     txt.Text = table.concat(lines, "\n")
                     if cOpts.follow then
-                        sf.CanvasPosition = Vector2.new(0, math.max(0, txt.AbsoluteSize.Y))
+                        task.defer(function()
+                            if sf and sf.Parent then
+                                sf.CanvasPosition = Vector2.new(0, math.max(0, sf.AbsoluteCanvasSize.Y))
+                            end
+                        end)
                     end
                 end,
                 Set = function(_, raw)
@@ -1846,7 +1859,7 @@ end
 
 local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v5.4 | Rare Auto-Equip, Tween Speed, Desync & Smart ROI",
+    subtitle = "v5.5 | Smart ROI, Rare Auto-Equip, Tween & Desync",
     configuration = {
         folderName = "WarnetopiaHub",
         fileName = "config_v5",
@@ -2170,7 +2183,7 @@ utilRow:CreateButton({
     name = "Save Config",
     callback = function()
         pcall(function() window:Save() end)
-        notify("Config Saved", "Saved current hub settings to WarnetopiaHub/config_v2.")
+        notify("Config Saved", "Tersimpan ke WarnetopiaHub/config_v5.json.")
     end,
 })
 utilRow:CreateButton({
@@ -2330,6 +2343,8 @@ tabSmart:CreateToggle({ name = "Auto Sell Obsolete Unused Parts", flag = "SmartS
 local lastSmartAction = 0
 local smartBusy = false
 local smartBusySince = 0
+local cachedDeskSpaceSig = ""
+local cachedDeskSpaceVal = true
 
 local function effectiveReserve(snap)
     local bills = totalDailyBills(snap)
@@ -2454,8 +2469,9 @@ local function runSmartStepInner(snap, view)
                         local oldId = curItem.id
                         local sellNote = S_FLAGS.autoSellReplaced and (" + Jual Bekas " .. curItem.name) or ""
                         return act("Swap upgrade: " .. curItem.name .. " -> " .. invItem.name .. sellNote, function()
+                            lastSmartAction = os.clock() + 0.55
                             sendAction("store", { uid = rec.uid })
-                            task.delay(0.35, function()
+                            task.delay(0.4, function()
                                 if isAlive() then
                                     markPlaceAttempt(itemId, { p = rec.p, s = sockName })
                                     sendAction("place", { item = itemId, pose = { p = rec.p, s = sockName } })
@@ -2749,8 +2765,18 @@ local function runSmartStepInner(snap, view)
         end
     end
 
-    -- 6. GOAL: Expand Rooms (4-Phase aware: don't freeze upgrades in Phase 2 while avgStationStars < 3.0!)
-    local hasDeskSpace = S_FLAGS.smartExpandDesks and findPoseForItem("desk_basic", view) ~= nil
+    -- 6. GOAL: Expand Rooms (cache hasDeskSpace per zone/object count so Smart Step stays instant)
+    local bagHasDesk = (snap.inventory and ((snap.inventory.desk_basic or 0) + (snap.inventory.desk_gaming or 0) + (snap.inventory.desk_console or 0) > 0))
+    local recentDeskBuy = recentBuyByKind.desk and (os.clock() - recentBuyByKind.desk < 6)
+    local hasDeskSpace = false
+    if S_FLAGS.smartExpandDesks or S_FLAGS.smartExpandRooms then
+        local layoutKey = tostring(#(snap.zones or {})) .. ":" .. tostring(deskCount) .. ":" .. tostring(placedCounts.ac_unit or 0)
+        if cachedDeskSpaceSig ~= layoutKey then
+            cachedDeskSpaceSig = layoutKey
+            cachedDeskSpaceVal = findPoseForItem("desk_basic", view) ~= nil
+        end
+        hasDeskSpace = S_FLAGS.smartExpandDesks and cachedDeskSpaceVal
+    end
     if S_FLAGS.smartExpandRooms then
         local nextRoom = nil
         for _, z in ipairs(Content.ZONES) do
@@ -2791,6 +2817,7 @@ local function runSmartStepInner(snap, view)
     -- 7 & 8. 4-PHASE EARLY-TO-ENDGAME ENGINE: Focus-Fire Star Push + Reachable Tier-Jump ROI
     local function tryExpandStation()
         if not (S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap) then return nil end
+        if bagHasDesk or recentDeskBuy then return nil end
         local desks = getUnlockedByKind("desk", level, snap)
         local chosenDesk = Catalog.BY_ID.desk_basic
         if S_FLAGS.smartMode == "Max Stars (4-5★)" or level >= 12 then
@@ -2962,7 +2989,7 @@ local function runSmartStepInner(snap, view)
         end
     end
 
-    -- 10. Star Decor Boost when rating < Target Stars
+    -- 10. Star Decor Boost when rating < Target Stars (sort by ratio first, check pose only on top candidates)
     if (S_FLAGS.autoStars or S_FLAGS.kaitunMode or S_FLAGS.smartMode == "Max Stars (4-5★)") and (snap.rep or 0) < S_FLAGS.targetStars then
         local decoCount = 0
         for _, rec in pairs(view.objects) do
@@ -2971,23 +2998,25 @@ local function runSmartStepInner(snap, view)
         end
         if decoCount < 12 then
             local decos = getUnlockedByKind("decor", level, snap)
-            local bestDeco = nil
+            local rankedDeco = {}
             for _, d in ipairs(decos) do
-                if (d.deco or 0) > 0 and d.cat ~= "home" and findPoseForItem(d.id, view) then
-                    local ratio = (d.deco or 0) / d.price
-                    if not bestDeco or ratio > bestDeco.ratio then
-                        bestDeco = { item = d, ratio = ratio }
-                    end
+                local recentD = recentBuyAt[d.id] and (os.clock() - recentBuyAt[d.id] < 6)
+                if (d.deco or 0) > 0 and d.cat ~= "home" and not d.needsHome and (snap.inventory[d.id] or 0) == 0 and not recentD then
+                    table.insert(rankedDeco, { item = d, ratio = (d.deco or 0) / math.max(1, d.price) })
                 end
             end
-            if bestDeco then
-                if spendable >= bestDeco.item.price then
-                    return act("Star Decor: " .. bestDeco.item.name, function()
-                        markBuyAttempt(bestDeco.item.id)
-                        sendAction("buy", { id = bestDeco.item.id })
-                    end)
-                else
-                    return saving("Star Decor: " .. bestDeco.item.name, bestDeco.item.price)
+            table.sort(rankedDeco, function(a, b) return a.ratio > b.ratio end)
+            for idx = 1, math.min(3, #rankedDeco) do
+                local d = rankedDeco[idx].item
+                if findPoseForItem(d.id, view) then
+                    if spendable >= d.price then
+                        return act("Star Decor: " .. d.name, function()
+                            markBuyAttempt(d.id)
+                            sendAction("buy", { id = d.id })
+                        end)
+                    else
+                        return saving("Star Decor: " .. d.name, d.price)
+                    end
                 end
             end
         end
@@ -3197,13 +3226,13 @@ local function runBatchUpgradeForDesks(kindList, tierLabel, sellOld)
                 else
                     markBuyAttempt(job.cand.id)
                     sendAction("buy", { id = job.cand.id })
-                    task.wait(0.42)
+                    task.wait(0.45)
                     sendAction("store", { uid = job.rec.uid })
-                    task.wait(0.36)
+                    task.wait(0.4)
                     markPlaceAttempt(job.cand.id, { p = job.rec.p, s = job.sock })
                     sendAction("place", { item = job.cand.id, pose = { p = job.rec.p, s = job.sock } })
-                    task.wait(0.42)
-                    if sellOld and job.cur.price and job.cur.price > 0 and not job.cur.rarity and not job.cur.secret and not job.cur.showcase then
+                    task.wait(0.5)
+                    if sellOld and job.cur.price and job.cur.price > 0 and not job.cur.rarity and not job.cur.secret and not job.cur.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(job.cur.id)) then
                         local sPost = getSnap()
                         if sPost and sPost.inventory and (sPost.inventory[job.cur.id] or 0) > 0 then
                             sendAction("sellBag", { id = job.cur.id, qty = 1 })
@@ -3649,7 +3678,7 @@ tabFarm:CreateToggle({
 
 tabFarm:CreateSection({ name = "Dynamic Pricing" })
 tabFarm:CreateToggle({ name = "Auto Apply Pricing Strategy", flag = "AutoFairPrice", value = false, callback = function(v) S_FLAGS.autoFairPrice = v end })
-tabFarm:CreateDropdown({
+local pricingDropdownRef = tabFarm:CreateDropdown({
     name = "Pricing Strategy",
     options = { "Fair (100%)", "Profit (+10%)", "Max Profit (+20%)", "Rep Boost (-10%)" },
     value = "Fair (100%)",
@@ -4293,6 +4322,9 @@ local function handleComplaintToast(txt)
         -- Price too high: reset to Fair and lock strategy to Fair so loop stops raising it back
         if string.find(low, "kemahalan", 1, true) or string.find(low, "mahal", 1, true) then
             S_FLAGS.pricingMode = "Fair (100%)"
+            if pricingDropdownRef and pricingDropdownRef.Set then
+                pcall(function() pricingDropdownRef:Set("Fair (100%)") end)
+            end
             sendAction("priceFairAll", {})
             logComplaint("  -> [FIX] Reset all prices to Fair (100%) and locked Fair pricing.")
         end
@@ -4433,7 +4465,7 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v5.4",
+    name = "Warnetopia Hub v5.5",
     text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -4536,7 +4568,10 @@ end)
 -- ESP Manager
 local espFolder = Instance.new("Folder")
 espFolder.Name = "WHUB_ESP"
-espFolder.Parent = game:GetService("CoreGui")
+pcall(function()
+    if setthreadidentity then pcall(setthreadidentity, 8) end
+    espFolder.Parent = (gethui and gethui()) or game:GetService("CoreGui")
+end)
 onCleanup(function()
     pcall(function() espFolder:Destroy() end)
 end)
@@ -5063,7 +5098,7 @@ task.spawn(function()
         if snap then
             local kOn = S_FLAGS.kaitunMode
             local busyLot = doLotMaintenance(snap)
-            if not busyLot then
+            if not busyLot and not S_FLAGS.desyncEnabled then
                 -- Mission m13 ("Kunjungi Toko Komputer Jaya") & m14 ("Kunjungi kelima toko kota")
             if (S_FLAGS.autoMissions or kOn) and snap.mission then
                 local mid = snap.mission.id
@@ -5216,4 +5251,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v5.4", "Rare Auto-Equip, Tween Speed, Desync Base & Smart ROI aktif.")
+notify("Warnetopia Hub v5.5", "Smart ROI, Rare Auto-Equip, Batch Upgrader, Tween & Desync siap.")
