@@ -1,5 +1,5 @@
--- d:\Users\MODERN 14\Documents\GEMINI\warnetopia_hub.luau
--- Warnetopia Hub v5.0: Bespoke Studio UI, 4-Phase Early-to-Endgame Smart ROI & Aesthetic Placement
+-- Warnetopia Hub v5.4 | Studio UI, Smart ROI, Rare Auto-Equip, Tween & Desync
+-- Dibuat oleh: Aripaja
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
@@ -712,7 +712,11 @@ end
 
 local function itemScore(item)
     if not item then return 0 end
-    return effectiveTier(item) * 10000000 + (item.price or 0)
+    local rareBonus = (Catalog.isMahakarya and Catalog.isMahakarya(item.id) and 3000000)
+        or (item.rarity == "sangat_langka" and 2000000)
+        or (item.rarity == "langka" and 1000000)
+        or 0
+    return effectiveTier(item) * 10000000 + rareBonus + (item.price or 0)
 end
 
 local function totalDailyBills(snap)
@@ -1842,7 +1846,7 @@ end
 
 local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v5.3 | Tween Speed, Physics Desync Base & Smart ROI",
+    subtitle = "v5.4 | Rare Auto-Equip, Tween Speed, Desync & Smart ROI",
     configuration = {
         folderName = "WarnetopiaHub",
         fileName = "config_v5",
@@ -2472,12 +2476,14 @@ local function runSmartStepInner(snap, view)
             end
         end
 
-        -- Place floor/wall items from bag (mount AC specifically inside an uncooled indoor zone first)
+        -- Place floor/wall items from bag (mount AC in uncooled zones; skip home-only items until floor 3 opens)
         local uncooledForBag = getZonesMissingAc(snap, view)
+        local homeOpen = GameConfig.homeTabOpen(snap.zones)
         for _, entry in ipairs(sortedInv) do
             local itemId, item = entry.id, entry.item
             if item.place ~= "stock" and item.place ~= "fixed" and item.place ~= "socket" and item.kind ~= "seat" then
-                if not (item.kind == "decor" and item.cat == "home" and not GameConfig.homeTabOpen(snap.zones)) then
+                local isHomeOnly = item.needsHome or item.home or (item.kind == "decor" and item.cat == "home")
+                if not isHomeOnly or homeOpen then
                     local pose = nil
                     if itemId == "ac_unit" and #uncooledForBag > 0 then
                         for _, zId in ipairs(uncooledForBag) do
@@ -4427,7 +4433,7 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v5.3",
+    name = "Warnetopia Hub v5.4",
     text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -5210,4 +5216,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v5.3", "Tween Speed, Physics Desync Base & Auto-Return Base aktif.")
+notify("Warnetopia Hub v5.4", "Rare Auto-Equip, Tween Speed, Desync Base & Smart ROI aktif.")
