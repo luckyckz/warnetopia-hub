@@ -5,6 +5,7 @@ local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local Lighting = game:GetService("Lighting")
+local LogService = game:GetService("LogService")
 local VirtualUser = game:GetService("VirtualUser")
 
 local LocalPlayer = Players.LocalPlayer
@@ -499,6 +500,7 @@ local S_FLAGS = {
     autoDayContinue = true,
     autoOfflineClaim = true,
     autoServeQueue = false,
+    autoResolveComplaints = true,
     priorityHours = true,
     minCustomerHours = 2,
     rejectLowHours = false,
@@ -560,7 +562,7 @@ local S_FLAGS = {
 local Rayfield = loadstring(game:HttpGet("https://sirius.menu/gen2"))()
 local window = Rayfield:CreateWindow({
     name = "Warnetopia Hub",
-    subtitle = "v2.1 • Kaitun, VIP Queue & Smart Progression",
+    subtitle = "v2.2 • Kaitun, Auto-Fix Complaints & Logs",
     sidebarLayout = true,
     configuration = {
         autoSave = true,
@@ -754,9 +756,13 @@ local smartConsole = tabSmart:CreateConsole({
     maxLines = 40,
 })
 
+local logActivityFn = nil
 local function logSmart(msg)
     pcall(function() smartLogText:Set(msg) end)
     pcall(function() smartConsole:Append(os.date("%H:%M:%S ") .. msg) end)
+    if logActivityFn then
+        pcall(logActivityFn, "[SMART] " .. msg)
+    end
 end
 
 tabSmart:CreateToggle({
@@ -1883,12 +1889,221 @@ hubBtnRow:CreateButton({ name = "Skip Tutorial", callback = function() sendActio
 hubBtnRow:CreateButton({ name = "Unload Hub", callback = function() fullCleanup() end })
 
 -- =========================================================
--- TAB 6: INFO
+-- TAB 6: LOGS & AUTO-RESOLVE COMPLAINTS
+-- =========================================================
+local tabLogs = window:CreateTab({ name = "Logs" })
+
+tabLogs:CreateToggle({
+    name = "Auto-Resolve Customer Complaints",
+    description = "Detects customer complaints (price, lag, hot, trash, broken, order, queue) and fixes them automatically.",
+    flag = "AutoResolveComplaints",
+    value = true,
+    callback = function(v) S_FLAGS.autoResolveComplaints = v end,
+})
+
+local complaintHistory = {}
+local complaintConsole = tabLogs:CreateConsole({
+    name = "Customer Complaints & Auto-Fixes",
+    height = 110,
+    follow = true,
+    maxLines = 80,
+})
+
+local activityConsole = tabLogs:CreateConsole({
+    name = "Activity & Progression Log",
+    height = 110,
+    follow = true,
+    maxLines = 80,
+})
+
+local sysConsole = tabLogs:CreateConsole({
+    name = "Console & Game Toasts Log",
+    height = 110,
+    follow = true,
+    maxLines = 80,
+})
+
+local function logComplaint(msg)
+    local line = os.date("%H:%M:%S ") .. msg
+    table.insert(complaintHistory, line)
+    if #complaintHistory > 120 then table.remove(complaintHistory, 1) end
+    pcall(function() complaintConsole:Append(line) end)
+end
+
+logActivityFn = function(msg)
+    pcall(function() activityConsole:Append(os.date("%H:%M:%S ") .. msg) end)
+end
+
+local function logSystem(msg)
+    pcall(function() sysConsole:Append(os.date("%H:%M:%S ") .. msg) end)
+end
+
+local logBtnRow = tabLogs:CreateGroup({ direction = "Horizontal" })
+logBtnRow:CreateButton({
+    name = "Clear All Logs",
+    callback = function()
+        table.clear(complaintHistory)
+        pcall(function() complaintConsole:Set("") end)
+        pcall(function() activityConsole:Set("") end)
+        pcall(function() sysConsole:Set("") end)
+    end,
+})
+logBtnRow:CreateButton({
+    name = "Copy Complaints",
+    callback = function()
+        if setclipboard then
+            setclipboard(table.concat(complaintHistory, "\n"))
+            notify("Logs", "Copied complaint log to clipboard.")
+        end
+    end,
+})
+
+-- Auto-resolve handler triggered by customer complaint toasts
+local function handleComplaintToast(txt)
+    local low = string.lower(txt or "")
+    local isComplaint = string.find(low, "kecewa", 1, true)
+        or string.find(low, "mahal", 1, true)
+        or string.find(low, "bosan menunggu", 1, true)
+        or string.find(low, "rusak", 1, true)
+        or string.find(low, "sampah", 1, true)
+        or string.find(low, "panas", 1, true)
+        or string.find(low, "lemot", 1, true)
+        or string.find(low, "tidak diantar", 1, true)
+    if not isComplaint then return end
+
+    logComplaint("[KELUHAN] " .. txt)
+    if not (S_FLAGS.autoResolveComplaints or S_FLAGS.kaitunMode) then return end
+
+    task.spawn(function()
+        local snap = getSnap()
+        if not snap then return end
+
+        -- 1. Price too high
+        if string.find(low, "kemahalan", 1, true) or string.find(low, "mahal", 1, true) then
+            sendAction("priceFairAll", {})
+            logComplaint("  -> [FIX] Reset all prices to Fair (priceFairAll).")
+        end
+
+        -- 2. Internet lag
+        if string.find(low, "lemot", 1, true) then
+            local curPlan = Content.PLAN_BY_ID[snap.internet]
+            local curCap = curPlan and curPlan.cap or 4
+            local upgraded = false
+            for _, plan in ipairs(Content.INTERNET_PLANS) do
+                if plan.cap > curCap and (snap.level or 1) >= (plan.level or 1) and (snap.money or 0) >= (plan.install or 0) then
+                    sendAction("plan", { id = plan.id })
+                    logComplaint("  -> [FIX] Upgraded internet to " .. plan.name .. ".")
+                    upgraded = true
+                    break
+                end
+            end
+            if not upgraded then
+                logComplaint("  -> [INFO] Need more cash/level to upgrade internet.")
+            end
+        end
+
+        -- 3. Hot room (No AC)
+        if string.find(low, "panas", 1, true) then
+            local ac = Catalog.BY_ID.ac_unit
+            if ac and (snap.level or 1) >= (ac.level or 3) and (snap.money or 0) >= ac.price then
+                markBuyAttempt("ac_unit")
+                sendAction("buy", { id = "ac_unit" })
+                logComplaint("  -> [FIX] Bought AC 1 PK (auto-placing from bag).")
+            else
+                logComplaint("  -> [INFO] Saving for AC 1 PK (" .. fmtMoney(snap.money or 0) .. " / " .. fmtMoney(ac and ac.price or 1200000) .. ").")
+            end
+        end
+
+        -- 4. Trash near desk
+        if string.find(low, "sampah", 1, true) then
+            local lot = getLotModel()
+            local objs = lot and lot:FindFirstChild("Objects")
+            local cleaned = 0
+            if objs then
+                for _, o in ipairs(objs:GetChildren()) do
+                    if string.sub(o.Name, 1, 6) == "trash_" then
+                        local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                        if p and p.Enabled then
+                            triggerPrompt(p, true)
+                            cleaned += 1
+                        end
+                    end
+                end
+            end
+            logComplaint("  -> [FIX] Cleaned " .. cleaned .. " trash item(s).")
+        end
+
+        -- 5. Broken PC / Console
+        if string.find(low, "rusak", 1, true) then
+            local lot = getLotModel()
+            local objs = lot and lot:FindFirstChild("Objects")
+            local repaired = 0
+            if objs then
+                for _, o in ipairs(objs:GetChildren()) do
+                    local p = o:FindFirstChildWhichIsA("ProximityPrompt", true)
+                    if p and p.Enabled and (string.find(p.ActionText or "", "Perbaiki", 1, true) or string.find(p.ObjectText or "", "Perbaiki", 1, true)) then
+                        triggerPrompt(p, true)
+                        repaired += 1
+                    end
+                end
+            end
+            logComplaint("  -> [FIX] Triggered repair on " .. repaired .. " station(s).")
+        end
+
+        -- 6. Queue wait too long
+        if string.find(low, "antre", 1, true) or string.find(low, "bosan menunggu", 1, true) then
+            local seated = 0
+            for _, cust in ipairs(snap.queue or {}) do
+                if cust and cust.id then
+                    sendAction("assign", { desk = "auto", id = cust.id })
+                    sendAction("serveQueued", { id = cust.id })
+                    seated += 1
+                end
+            end
+            logComplaint("  -> [FIX] Flushed queue (" .. seated .. " customer(s) assigned).")
+        end
+
+        -- 7. Undelivered food order
+        if string.find(low, "tidak diantar", 1, true) or string.find(low, "pesanan", 1, true) then
+            for _, m in ipairs(snap.menu or {}) do
+                if m.hasAppliance and (m.stock or 0) <= 0 then
+                    for _, item in ipairs(Catalog.ITEMS) do
+                        if item.food == m.id and (snap.money or 0) >= item.price then
+                            sendAction("buy", { id = item.id })
+                            logComplaint("  -> [FIX] Restocked empty " .. item.name .. ".")
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end)
+end
+
+trackConn(Remotes:WaitForChild("Toast").OnClientEvent, function(data)
+    if type(data) == "table" and type(data.text) == "string" then
+        local prefix = data.bad and "[TOAST:ERR] " or "[TOAST] "
+        logSystem(prefix .. data.text)
+        handleComplaintToast(data.text)
+    end
+end)
+
+trackConn(LogService.MessageOut, function(msg, msgType)
+    local tag = "[PRINT] "
+    if msgType == Enum.MessageType.MessageWarning then tag = "[WARN] "
+    elseif msgType == Enum.MessageType.MessageError then tag = "[ERROR] "
+    elseif msgType == Enum.MessageType.MessageInfo then tag = "[INFO] "
+    end
+    logSystem(tag .. tostring(msg))
+end)
+
+-- =========================================================
+-- TAB 7: INFO
 -- =========================================================
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v2.1",
+    name = "Warnetopia Hub v2.2",
     text = "Dibuat oleh: Aripaja\nUI Framework: Rayfield Gen2\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
@@ -2248,6 +2463,7 @@ task.spawn(function()
                             recentHandledCust[cust.id] = now
                             hubRejectedCount += 1
                             sendAction("reject", { id = cust.id })
+                            if logActivityFn then logActivityFn(string.format("[REJECT] %s (%dh < %dh min)", tostring(cust.name or cust.id), hrs, S_FLAGS.minCustomerHours)) end
                         else
                             table.insert(eligible, cust)
                         end
