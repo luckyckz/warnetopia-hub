@@ -644,6 +644,16 @@ local function isOsShopBuyable(id, item, snap)
     return true
 end
 
+local function effectiveTier(item)
+    if not item then return 0 end
+    if item.tier then return item.tier end
+    if item.comfort then return item.comfort end
+    if item.kind == "desk" then
+        return (item.price >= 300000 and 3) or (item.price >= 120000 and 2) or 1
+    end
+    return 0
+end
+
 local function getUnlockedByKind(kind, maxLevel, snap)
     local list = {}
     for id, item in pairs(Catalog.BY_ID) do
@@ -654,8 +664,9 @@ local function getUnlockedByKind(kind, maxLevel, snap)
         end
     end
     table.sort(list, function(a, b)
-        if (a.tier or 0) ~= (b.tier or 0) then
-            return (a.tier or 0) > (b.tier or 0)
+        local ta, tb = effectiveTier(a), effectiveTier(b)
+        if ta ~= tb then
+            return ta > tb
         end
         return (a.price or 0) > (b.price or 0)
     end)
@@ -664,7 +675,7 @@ end
 
 local function itemScore(item)
     if not item then return 0 end
-    return (item.tier or 0) * 10000000 + (item.price or 0)
+    return effectiveTier(item) * 10000000 + (item.price or 0)
 end
 
 local function totalDailyBills(snap)
@@ -703,6 +714,7 @@ local S_FLAGS = {
     -- Smart Progression & Profit Guard
     smartEnabled = false,
     smartMode = "Balanced Profit",
+    useManualReserve = false,
     smartReserve = 120000,
     strictSalaryGuard = true,
     skipStaffWhenAuto = true,
@@ -713,6 +725,12 @@ local S_FLAGS = {
     smartStaff = false,
     smartComplete = true,
     smartUpgrade = true,
+    upSeats = true,
+    upUnits = true,
+    upDisplays = true,
+    upPeripherals = true,
+    autoSellReplaced = true,
+    prioritizeSeats = false,
     smartExpandDesks = true,
     smartExpandRooms = true,
     smartAppliances = true,
@@ -1783,7 +1801,7 @@ end
 
 local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v5.1 | Bespoke Ops UI, Zero-Drain Smart ROI & Multi-Zone AC",
+    subtitle = "v5.2 | Studio UI, Auto-Reserve, Seat & Part Upgrader (+Jual Bekas)",
     configuration = {
         folderName = "WarnetopiaHub",
         fileName = "config_v5",
@@ -2140,6 +2158,10 @@ local smartConsole = tabSmart:CreateConsole({
 })
 
 local logActivityFn = nil
+local runSmartStep = nil
+local lastSavedLogMsg = ""
+local lastSavedLogAt = 0
+
 local function logSmart(msg)
     pcall(function() smartLogText:Set(msg) end)
     pcall(function() smartConsole:Append(os.date("%H:%M:%S ") .. msg) end)
@@ -2153,7 +2175,15 @@ tabSmart:CreateToggle({
     description = "ROI-driven upgrades, expansion, and profit guard.",
     flag = "SmartEnabled",
     value = false,
-    callback = function(v) S_FLAGS.smartEnabled = v end,
+    callback = function(v)
+        S_FLAGS.smartEnabled = v
+        if v and runSmartStep then
+            task.spawn(runSmartStep, true)
+        elseif not v then
+            lastSmartSummary = "Smart OFF"
+            pcall(function() smartLogText:Set("Smart Progression nonaktif. Aktifkan toggle atau Kaitun Mode.") end)
+        end
+    end,
 })
 
 tabSmart:CreateDropdown({
@@ -2164,9 +2194,17 @@ tabSmart:CreateDropdown({
     callback = function(v) S_FLAGS.smartMode = v end,
 })
 
+tabSmart:CreateToggle({
+    name = "Pakai Reserve Manual (Override Auto 1.5x Tagihan)",
+    description = "Jika OFF (rekomendasi), reserve otomatis hanya 1.5x tagihan harian agar uang cepat dipakai upgrade.",
+    flag = "UseManualReserve",
+    value = false,
+    callback = function(v) S_FLAGS.useManualReserve = v end,
+})
+
 tabSmart:CreateSlider({
-    name = "Cash Reserve Floor (x1,000 Rp)",
-    description = "Always keeps at least max(Reserve, 1.5x daily bills) so cash never goes negative.",
+    name = "Manual Cash Reserve Floor (x1,000 Rp)",
+    description = "Aktif jika Pakai Reserve Manual ON. Default Auto menahan 1.5x tagihan harian saja.",
     range = { 0, 5000 },
     increment = 25,
     value = 120,
@@ -2225,26 +2263,36 @@ tabSmart:CreateButton({
     end,
 })
 
-tabSmart:CreateSection({ name = "Upgrade & Expansion Toggles" })
+tabSmart:CreateSection({ name = "Upgrade & Replacement Toggles" })
 
 tabSmart:CreateToggle({ name = "Auto Place & Swap Better Inventory", flag = "SmartPlaceInv", value = true, callback = function(v) S_FLAGS.smartPlaceInv = v end })
+tabSmart:CreateToggle({ name = "Jual Otomatis Barang Bekas Upgrade", description = "Langsung jual part lama (kursi/PC/monitor/keyboard/mouse) setelah diganti part baru (+50% cashback).", flag = "AutoSellReplaced", value = true, callback = function(v) S_FLAGS.autoSellReplaced = v end })
 tabSmart:CreateToggle({ name = "Auto Upgrade Station Hardware (ROI Order)", flag = "SmartUpgrade", value = true, callback = function(v) S_FLAGS.smartUpgrade = v end })
+tabSmart:CreateToggle({ name = "Prioritaskan Upgrade Kursi Semua Meja", description = "Upgrade kursi plastik ke kursi kantor/gaming lebih dulu untuk naik kenyamanan & bintang.", flag = "PrioritizeSeats", value = false, callback = function(v) S_FLAGS.prioritizeSeats = v end })
+tabSmart:CreateToggle({ name = "Upgrade Kursi (Seat)", flag = "UpSeats", value = true, callback = function(v) S_FLAGS.upSeats = v end })
+tabSmart:CreateToggle({ name = "Upgrade PC / Console Unit", flag = "UpUnits", value = true, callback = function(v) S_FLAGS.upUnits = v end })
+tabSmart:CreateToggle({ name = "Upgrade Monitor / TV", flag = "UpDisplays", value = true, callback = function(v) S_FLAGS.upDisplays = v end })
+tabSmart:CreateToggle({ name = "Upgrade Keyboard & Mouse", flag = "UpPeripherals", value = true, callback = function(v) S_FLAGS.upPeripherals = v end })
 tabSmart:CreateToggle({ name = "Auto Complete Incomplete Stations", flag = "SmartComplete", value = true, callback = function(v) S_FLAGS.smartComplete = v end })
 tabSmart:CreateToggle({ name = "Auto Build New Stations (Auto Perbesar)", flag = "SmartExpandDesks", value = true, callback = function(v) S_FLAGS.smartExpandDesks = v end })
 tabSmart:CreateToggle({ name = "Auto Expand Rooms (Buka Ruangan)", flag = "SmartExpandRooms", value = true, callback = function(v) S_FLAGS.smartExpandRooms = v end })
 tabSmart:CreateToggle({ name = "Auto Buy Appliances / AC / Bin / Arcade", flag = "SmartAppliances", value = true, callback = function(v) S_FLAGS.smartAppliances = v end })
 tabSmart:CreateToggle({ name = "Auto Upgrade Internet (When Near Cap)", flag = "SmartInternet", value = true, callback = function(v) S_FLAGS.smartInternet = v end })
 tabSmart:CreateToggle({ name = "Auto Buy Licenses (Matched to Tier)", flag = "SmartLicenses", value = true, callback = function(v) S_FLAGS.smartLicenses = v end })
-tabSmart:CreateToggle({ name = "Auto Sell Common Unused Parts", flag = "SmartSellJunk", value = false, callback = function(v) S_FLAGS.smartSellJunk = v end })
+tabSmart:CreateToggle({ name = "Auto Sell Obsolete Unused Parts", flag = "SmartSellJunk", value = false, callback = function(v) S_FLAGS.smartSellJunk = v end })
 
--- Smart Progression Engine v4.0 (True ROI, Anti-Boncos, Anti-Stuck Watchdog)
+-- Smart Progression Engine v5.2 (True ROI, Comfort Tiers, Auto-Swap+Sell & Auto-Reserve)
 local lastSmartAction = 0
 local smartBusy = false
 local smartBusySince = 0
 
 local function effectiveReserve(snap)
     local bills = totalDailyBills(snap)
-    return math.max(S_FLAGS.smartReserve, math.floor(bills * 1.5))
+    local autoFloor = math.max(100000, math.floor(bills * 1.5))
+    if S_FLAGS.useManualReserve then
+        return math.max(S_FLAGS.smartReserve, autoFloor)
+    end
+    return autoFloor
 end
 
 local function isStaffUseful(roleId)
@@ -2268,6 +2316,7 @@ local function runSmartStepInner(snap, view)
     local function act(label, fn)
         lastSmartAction = os.clock()
         lastSmartSummary = label
+        lastSavedLogMsg = ""
         logSmart(label)
         fn()
         return true
@@ -2277,12 +2326,16 @@ local function runSmartStepInner(snap, view)
         lastSmartAction = os.clock()
         local pct = needCost > 0 and math.clamp(math.floor((spendable / needCost) * 100), 0, 99) or 0
         lastSmartSummary = string.format("%s (%d%%)", label, pct)
-        pcall(function()
-            smartLogText:Set(string.format(
-                "Target: %s (%d%% | %s / %s spendable | Cash %s - Reserve %s)",
-                label, pct, fmtMoney(spendable), fmtMoney(needCost), fmtMoney(money), fmtMoney(reserve)
-            ))
-        end)
+        local msg = string.format(
+            "Menunggu dana: %s (%d%% | %s / %s spendable | Cash %s - Reserve %s)",
+            label, pct, fmtMoney(spendable), fmtMoney(needCost), fmtMoney(money), fmtMoney(reserve)
+        )
+        pcall(function() smartLogText:Set(msg) end)
+        if label ~= lastSavedLogMsg or (os.clock() - lastSavedLogAt > 20) then
+            lastSavedLogMsg = label
+            lastSavedLogAt = os.clock()
+            pcall(function() smartConsole:Append(os.date("%H:%M:%S ") .. msg) end)
+        end
         return false
     end
 
@@ -2353,11 +2406,23 @@ local function runSmartStepInner(snap, view)
                     end
                     if bestSwap then
                         local rec, curItem = bestSwap.rec, bestSwap.curItem
-                        return act("Swap upgrade: " .. curItem.name .. " -> " .. invItem.name, function()
+                        local oldId = curItem.id
+                        local sellNote = S_FLAGS.autoSellReplaced and (" + Jual Bekas " .. curItem.name) or ""
+                        return act("Swap upgrade: " .. curItem.name .. " -> " .. invItem.name .. sellNote, function()
                             sendAction("store", { uid = rec.uid })
                             task.delay(0.35, function()
                                 if isAlive() then
+                                    markPlaceAttempt(itemId, { p = rec.p, s = sockName })
                                     sendAction("place", { item = itemId, pose = { p = rec.p, s = sockName } })
+                                    if S_FLAGS.autoSellReplaced and curItem.price and curItem.price > 0 and not curItem.rarity and not curItem.secret and not curItem.showcase and not (Catalog.isMahakarya and Catalog.isMahakarya(oldId)) then
+                                        task.delay(0.45, function()
+                                            if not isAlive() then return end
+                                            local sNow = getSnap()
+                                            if sNow and sNow.inventory and (sNow.inventory[oldId] or 0) > 0 then
+                                                sendAction("sellBag", { id = oldId, qty = 1 })
+                                            end
+                                        end)
+                                    end
                                 end
                             end)
                         end)
@@ -2709,36 +2774,45 @@ local function runSmartStepInner(snap, view)
 
     local function tryBestUpgrade()
         if not S_FLAGS.smartUpgrade then return nil end
-        local kindWeight = { unit_pc = 3.5, unit_console = 3.5, display = 2.2, seat = 1.7, keyboard = 1.3, mouse = 1.2 }
+        local kindWeight = {
+            unit_pc = S_FLAGS.upUnits and 3.5 or 0,
+            unit_console = S_FLAGS.upUnits and 3.5 or 0,
+            display = S_FLAGS.upDisplays and 2.2 or 0,
+            seat = S_FLAGS.upSeats and (S_FLAGS.prioritizeSeats and 6.0 or 2.5) or 0,
+            keyboard = S_FLAGS.upPeripherals and 1.3 or 0,
+            mouse = S_FLAGS.upPeripherals and 1.2 or 0,
+        }
         local unlockedByKind = {}
-        for k, _ in pairs(kindWeight) do
-            unlockedByKind[k] = getUnlockedByKind(k, level, snap) -- sorted highest tier first
+        for k, w in pairs(kindWeight) do
+            if w > 0 then
+                unlockedByKind[k] = getUnlockedByKind(k, level, snap)
+            else
+                unlockedByKind[k] = {}
+            end
         end
 
-        -- Compute per-desk min/max tier so we Focus-Fire finish a station's star jump!
+        -- Compute per-desk min/max effectiveTier (handles BOTH .tier AND .comfort for chairs!)
         local deskMaxTier, deskMinTier = {}, {}
         for _, rec in pairs(view.objects) do
             if rec.p then
                 local c = Catalog.BY_ID[rec.id]
-                if c and kindWeight[c.kind] then
-                    local t = c.tier or 1
+                if c and kindWeight[c.kind] and kindWeight[c.kind] > 0 then
+                    local t = effectiveTier(c)
                     deskMaxTier[rec.p] = math.max(deskMaxTier[rec.p] or 0, t)
                     deskMinTier[rec.p] = math.min(deskMinTier[rec.p] or 99, t)
                 end
             end
         end
 
-        -- Reachable budget window: avoids stalling 15 days on a 15M endgame part when 1-2M mid/high upgrades multiply income 5x NOW!
         local isEndgame = (level >= 25 or avgStationStars >= 4.2)
         local reachableCap = isEndgame and math.huge or math.max(spendable * 1.45, income * 2.5, 650000)
 
         local bestGoal = nil
-        -- Skip buying another upgrade for a kind that already has an upgrade waiting in bag or bought < 5s ago
         local pendingBagScoreByKind = {}
         for invId, qty in pairs(snap.inventory or {}) do
             if qty > 0 then
                 local it = Catalog.BY_ID[invId]
-                if it and kindWeight[it.kind] then
+                if it and kindWeight[it.kind] and kindWeight[it.kind] > 0 then
                     local sc = itemScore(it)
                     if not pendingBagScoreByKind[it.kind] or sc > pendingBagScoreByKind[it.kind] then
                         pendingBagScoreByKind[it.kind] = sc
@@ -2750,14 +2824,13 @@ local function runSmartStepInner(snap, view)
         for _, rec in pairs(view.objects) do
             if rec.p and not view.busy[rec.p] then
                 local cur = Catalog.BY_ID[rec.id]
-                local w = cur and kindWeight[cur.kind]
+                local w = cur and kindWeight[cur.kind] or 0
                 local cands = cur and unlockedByKind[cur.kind]
                 local hasPendingInBag = cur and pendingBagScoreByKind[cur.kind] and pendingBagScoreByKind[cur.kind] > itemScore(cur)
                 local boughtRecently = cur and recentBuyByKind[cur.kind] and (os.clock() - recentBuyByKind[cur.kind] < 5)
-                if w and cands and #cands > 0 and not hasPendingInBag and not boughtRecently then
+                if w > 0 and cands and #cands > 0 and not hasPendingInBag and not boughtRecently then
                     local desk = view.objects[rec.p]
                     local mode = desk and PlaceLogic.stationMode(desk, view)
-                    -- Pick HIGHEST reachable tier above cur (or cheapest tier above cur if all exceed reachableCap)
                     local chosenCand = nil
                     local cheapestHigher = nil
                     for _, cand in ipairs(cands) do
@@ -2769,16 +2842,15 @@ local function runSmartStepInner(snap, view)
                                 cheapestHigher = cand
                             end
                             if cand.price <= reachableCap then
-                                chosenCand = cand -- cands is sorted highest-tier first, so first reachable = highest reachable!
+                                chosenCand = cand
                                 break
                             end
                         end
                     end
                     chosenCand = chosenCand or cheapestHigher
                     if chosenCand then
-                        local curTier = cur.tier or 1
-                        local tierGain = math.max(1, (chosenCand.tier or 1) - curTier)
-                        -- Focus-Fire bonus: prioritize finishing stations that already have a higher-tier part (immediate star + hourly rate jump!)
+                        local curTier = math.max(1, effectiveTier(cur))
+                        local tierGain = math.max(1, effectiveTier(chosenCand) - curTier)
                         local focusBonus = ((deskMaxTier[rec.p] or 1) > curTier) and 1.65 or 1.0
                         local affordBonus = (spendable >= chosenCand.price) and 1.35 or 1.0
                         local roi = ((tierGain * w * 1000000) / math.max(10000, chosenCand.price)) * focusBonus * affordBonus
@@ -2918,7 +2990,7 @@ local function runSmartStepInner(snap, view)
     return false
 end
 
-local function runSmartStep(force)
+runSmartStep = function(force)
     if smartBusy then
         if os.clock() - smartBusySince > 12 then
             smartBusy = false
@@ -2944,16 +3016,184 @@ local function runSmartStep(force)
     return res == true
 end
 
-tabSmart:CreateButton({
+local smartActionRow = tabSmart:CreateGroup({ direction = "Horizontal" })
+smartActionRow:CreateButton({
     name = "Run 1 Smart Step Now",
     callback = function()
         task.spawn(function()
             if not runSmartStep(true) then
-                logSmart("No safe/profitable upgrade right now (Cash protected).")
+                local sNow = getSnap()
+                if sNow then
+                    local res = effectiveReserve(sNow)
+                    logSmart("Ditahan/Optimal. Spendable " .. fmtMoney(math.max(0, (sNow.money or 0) - res)) .. " (Reserve " .. fmtMoney(res) .. ")")
+                end
             end
         end)
     end,
 })
+smartActionRow:CreateButton({
+    name = "Reset Reserve ke Auto",
+    callback = function()
+        S_FLAGS.useManualReserve = false
+        S_FLAGS.smartReserve = 120000
+        notify("Reserve Auto", "Menggunakan auto-reserve 1.5x tagihan harian.")
+        task.spawn(runSmartStep, true)
+    end,
+})
+
+do
+tabSmart:CreateSection({ name = "Upgrade Barang Semua Meja (+ Jual Bekas)" })
+local batchKindChoice = "Kursi (Seat)"
+local batchTierChoice = "Terbaik Sesuai Level"
+local batchSelling = false
+
+local batchKindMap = {
+    ["Kursi (Seat)"] = { "seat" },
+    ["PC Unit"] = { "unit_pc" },
+    ["Monitor / TV"] = { "display" },
+    ["Keyboard"] = { "keyboard" },
+    ["Mouse"] = { "mouse" },
+    ["Console Unit"] = { "unit_console" },
+    ["Semua Bagian (Kursi+PC+Layar+KB+Mouse)"] = { "seat", "unit_pc", "display", "keyboard", "mouse" },
+}
+
+tabSmart:CreateDropdown({
+    name = "Pilih Jenis Barang per Meja",
+    options = {
+        "Kursi (Seat)",
+        "PC Unit",
+        "Monitor / TV",
+        "Keyboard",
+        "Mouse",
+        "Console Unit",
+        "Semua Bagian (Kursi+PC+Layar+KB+Mouse)",
+    },
+    value = "Kursi (Seat)",
+    forgetState = true,
+    callback = function(v) batchKindChoice = v end,
+})
+
+tabSmart:CreateDropdown({
+    name = "Target Level Upgrade",
+    options = { "Terbaik Sesuai Level", "Tier 3 (Gaming / LED)", "Tier 2 (Kantor / Standar)" },
+    value = "Terbaik Sesuai Level",
+    forgetState = true,
+    callback = function(v) batchTierChoice = v end,
+})
+
+local function runBatchUpgradeForDesks(kindList, tierLabel, sellOld)
+    if batchSelling then
+        notify("Batch Upgrade", "Proses batch upgrade masih berjalan.")
+        return
+    end
+    batchSelling = true
+    task.spawn(function()
+        local okBatch, errBatch = pcall(function()
+            local snap = getSnap()
+            local view = buildPlaceView()
+            if not snap or not view then return end
+            local level = snap.level or 1
+            local reserve = effectiveReserve(snap)
+            local maxTierCap = (tierLabel == "Tier 2 (Kantor / Standar)" and 2.5)
+                or (tierLabel == "Tier 3 (Gaming / LED)" and 3.0)
+                or 99
+
+            local targetByKind = {}
+            for _, k in ipairs(kindList) do
+                for _, cand in ipairs(getUnlockedByKind(k, level, snap)) do
+                    if effectiveTier(cand) <= maxTierCap then
+                        targetByKind[k] = cand
+                        break
+                    end
+                end
+            end
+
+            local upgraded, skippedBusy, skippedMoney = 0, 0, 0
+            local jobs = {}
+            for _, rec in pairs(view.objects) do
+                if rec.p then
+                    local cur = Catalog.BY_ID[rec.id]
+                    local cand = cur and targetByKind[cur.kind]
+                    local desk = view.objects[rec.p]
+                    local mode = desk and PlaceLogic.stationMode(desk, view)
+                    if cur and cand and itemScore(cand) > itemScore(cur) then
+                        local compat = true
+                        if mode == "pc" and cand.tvOnly then compat = false
+                        elseif mode == "console" and (cand.kind == "unit_pc" or cand.kind == "keyboard" or cand.kind == "mouse") then compat = false end
+                        if compat then
+                            if view.busy[rec.p] then
+                                skippedBusy += 1
+                            else
+                                table.insert(jobs, { rec = rec, cur = cur, cand = cand, sock = Catalog.SOCKET_OF_KIND[cur.kind] })
+                            end
+                        end
+                    end
+                end
+            end
+
+            if #jobs == 0 then
+                local msg = skippedBusy > 0
+                    and (skippedBusy .. " meja sedang dipakai pelanggan, tunggu sebentar lalu klik lagi.")
+                    or "Semua meja kosong sudah di target tier ini!"
+                logSmart("[BATCH] " .. msg)
+                notify("Batch Upgrade", msg)
+                return
+            end
+
+            logSmart(string.format("[BATCH] Mulai upgrade %d part (%s)...", #jobs, batchKindChoice))
+            for _, job in ipairs(jobs) do
+                if not isAlive() then break end
+                local sNow = getSnap()
+                local avail = math.max(0, ((sNow and sNow.money) or 0) - reserve)
+                if avail < job.cand.price then
+                    skippedMoney += 1
+                else
+                    markBuyAttempt(job.cand.id)
+                    sendAction("buy", { id = job.cand.id })
+                    task.wait(0.42)
+                    sendAction("store", { uid = job.rec.uid })
+                    task.wait(0.36)
+                    markPlaceAttempt(job.cand.id, { p = job.rec.p, s = job.sock })
+                    sendAction("place", { item = job.cand.id, pose = { p = job.rec.p, s = job.sock } })
+                    task.wait(0.42)
+                    if sellOld and job.cur.price and job.cur.price > 0 and not job.cur.rarity and not job.cur.secret and not job.cur.showcase then
+                        local sPost = getSnap()
+                        if sPost and sPost.inventory and (sPost.inventory[job.cur.id] or 0) > 0 then
+                            sendAction("sellBag", { id = job.cur.id, qty = 1 })
+                        end
+                    end
+                    upgraded += 1
+                    logSmart(string.format("[BATCH %d/%d] %s -> %s%s", upgraded, #jobs, job.cur.name, job.cand.name, sellOld and " (Bekas dijual)" or ""))
+                    task.wait(0.2)
+                end
+            end
+
+            local summary = string.format("Selesai %d meja! (%d dipakai pelanggan, %d kurang dana)", upgraded, skippedBusy, skippedMoney)
+            logSmart("[BATCH] " .. summary)
+            notify("Batch Upgrade Selesai", summary)
+        end)
+        batchSelling = false
+        if not okBatch then
+            logSmart("[BATCH ERR] " .. tostring(errBatch))
+        end
+    end)
+end
+
+local batchBtnRow = tabSmart:CreateGroup({ direction = "Horizontal" })
+batchBtnRow:CreateButton({
+    name = "Upgrade Pilihan (+ Jual Bekas)",
+    callback = function()
+        local kList = batchKindMap[batchKindChoice] or { "seat" }
+        runBatchUpgradeForDesks(kList, batchTierChoice, true)
+    end,
+})
+batchBtnRow:CreateButton({
+    name = "Upgrade Semua Kursi (+ Jual Bekas)",
+    callback = function()
+        runBatchUpgradeForDesks({ "seat" }, "Terbaik Sesuai Level", true)
+    end,
+})
+end
 
 tabSmart:CreateSection({ name = "Inventory & Bag Manager" })
 local bagBtnRow = tabSmart:CreateGroup({ direction = "Horizontal" })
@@ -4000,8 +4240,8 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v5.1",
-    text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI (Bespoke) + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
+    name = "Warnetopia Hub v5.2",
+    text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
 })
 
 tabInfo:CreateText({
@@ -4775,4 +5015,4 @@ task.spawn(function()
     end
 end)
 
-notify("Warnetopia Hub v5.1", "Zero-Drain Smart ROI, Multi-Zone AC, Exact Prompt Range & Fair Lock aktif.")
+notify("Warnetopia Hub v5.2", "Auto-Reserve, Seat & Part Upgrader (+Jual Bekas) aktif. RightShift buka Hub.")
