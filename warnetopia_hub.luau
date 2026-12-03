@@ -158,26 +158,73 @@ local function fmtMoney(n)
     return sign .. "Rp " .. out
 end
 
--- Safe movement respecting GameConfig.MOVE_GUARD (~16.38 studs/s max continuous)
+-- Safe movement respecting GameConfig.MOVE_GUARD (~16.38 studs/s) with noclip transit & instant cancel
 local movingLock = false
-local function safeWalkTo(targetPos, stopDist, timeoutSec)
+local walkCancel = false
+
+local function stopWalking()
+    walkCancel = true
+end
+
+local function safeWalkTo(targetPos, stopDist, timeoutSec, abortOnManualInput)
     stopDist = stopDist or 6
-    timeoutSec = timeoutSec or 25
-    local _, hrp, hum = getCharacterParts()
-    if not hrp or not hum then return false end
+    timeoutSec = timeoutSec or 30
+    if abortOnManualInput == nil then abortOnManualInput = true end
+
+    local char, hrp, hum = getCharacterParts()
+    if not char or not hrp or not hum then return false end
     if (hrp.Position - targetPos).Magnitude <= stopDist then
         return true
     end
     if movingLock then return false end
     movingLock = true
+    walkCancel = false
+
+    -- Save original CanCollide states so we restore them cleanly after transit
+    local savedCollide = {}
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then
+            savedCollide[part] = part.CanCollide
+        end
+    end
+
+    local function restoreChar()
+        for part, orig in pairs(savedCollide) do
+            if part and part.Parent then
+                pcall(function() part.CanCollide = orig end)
+            end
+        end
+        local _, curHrp = getCharacterParts()
+        if curHrp then
+            pcall(function()
+                curHrp.AssemblyLinearVelocity = Vector3.zero
+                curHrp.AssemblyAngularVelocity = Vector3.zero
+            end)
+        end
+    end
 
     local ok = false
     local started = os.clock()
-    local speed = math.min(15.8, (GameConfig.PLAYER_SPEED or 3.6) * S * ((GameConfig.MOVE_GUARD and GameConfig.MOVE_GUARD.margin or 1.3) - 0.04))
+    local speed = math.min(15.6, (GameConfig.PLAYER_SPEED or 3.6) * S * ((GameConfig.MOVE_GUARD and GameConfig.MOVE_GUARD.margin or 1.3) - 0.05))
+    local curPos = hrp.Position
+    local targetY = math.max(3.1, targetPos.Y + 3.0)
+
+    local noclipConn
+    noclipConn = RunService.Stepped:Connect(function()
+        if not movingLock or walkCancel or not isAlive() then return end
+        local c = LocalPlayer.Character
+        if c then
+            for _, part in ipairs(c:GetDescendants()) do
+                if part:IsA("BasePart") and part.CanCollide then
+                    part.CanCollide = false
+                end
+            end
+        end
+    end)
 
     local stepConn
     stepConn = RunService.Heartbeat:Connect(function(dt)
-        if not isAlive() or os.clock() - started > timeoutSec then
+        if walkCancel or not isAlive() or (os.clock() - started > timeoutSec) then
             stepConn:Disconnect()
             movingLock = false
             return
@@ -188,36 +235,47 @@ local function safeWalkTo(targetPos, stopDist, timeoutSec)
             movingLock = false
             return
         end
-        local delta = Vector3.new(targetPos.X - curHrp.Position.X, 0, targetPos.Z - curHrp.Position.Z)
-        local dist = delta.Magnitude
-        local yDiff = math.abs(targetPos.Y - curHrp.Position.Y)
-        if dist <= stopDist and yDiff <= 8 then
+        if abortOnManualInput and curHum.MoveDirection.Magnitude > 0.15 and (os.clock() - started > 0.35) then
+            walkCancel = true
+            stepConn:Disconnect()
+            movingLock = false
+            return
+        end
+        -- Resync if server rubberbanded significantly, otherwise step smoothly
+        if (curHrp.Position - curPos).Magnitude > 8 then
+            curPos = curHrp.Position
+        end
+        local deltaXZ = Vector3.new(targetPos.X - curPos.X, 0, targetPos.Z - curPos.Z)
+        local distXZ = deltaXZ.Magnitude
+        if distXZ <= stopDist then
+            curPos = Vector3.new(curPos.X, targetY, curPos.Z)
+            curHrp.AssemblyLinearVelocity = Vector3.zero
+            curHrp.CFrame = CFrame.new(curPos)
             ok = true
             stepConn:Disconnect()
             movingLock = false
             return
         end
-        local step = math.min(dist, speed * dt)
-        local dir = dist > 0.01 and delta.Unit or Vector3.zero
-        local nextX = curHrp.Position.X + dir.X * step
-        local nextZ = curHrp.Position.Z + dir.Z * step
-        local nextY = curHrp.Position.Y
-        if dist < 6 and yDiff > 2 then
-            nextY = targetPos.Y + 3
-        end
+        local step = math.min(distXZ, speed * math.min(dt, 0.05))
+        local dir = deltaXZ.Unit
+        local nextY = curPos.Y + (targetY - curPos.Y) * math.min(1, dt * 6)
+        curPos = Vector3.new(curPos.X + dir.X * step, math.max(3.1, nextY), curPos.Z + dir.Z * step)
         curHrp.AssemblyLinearVelocity = Vector3.zero
-        curHrp.CFrame = CFrame.lookAt(Vector3.new(nextX, nextY, nextZ), Vector3.new(targetPos.X, nextY, targetPos.Z))
+        curHrp.AssemblyAngularVelocity = Vector3.zero
+        curHrp.CFrame = CFrame.lookAt(curPos, Vector3.new(targetPos.X, curPos.Y, targetPos.Z))
     end)
 
     while movingLock and isAlive() do
         task.wait(0.05)
     end
-    if stepConn and stepConn.Connected then
-        stepConn:Disconnect()
-    end
+    if stepConn and stepConn.Connected then stepConn:Disconnect() end
+    if noclipConn and noclipConn.Connected then noclipConn:Disconnect() end
     movingLock = false
+    restoreChar()
     return ok
 end
+
+onCleanup(stopWalking)
 
 local function triggerPrompt(prompt, walkIfFar)
     if not prompt or not prompt.Parent then return false end
@@ -658,9 +716,17 @@ btnRow2:CreateButton({
     end,
 })
 
-tabHome:CreateButton({
+local utilRow = tabHome:CreateGroup({ direction = "Horizontal" })
+utilRow:CreateButton({
     name = "Center UI Window",
     callback = function() clampWindow(true) end,
+})
+utilRow:CreateButton({
+    name = "Stop Walking",
+    callback = function()
+        stopWalking()
+        notify("Stopped", "Cancelled active movement.")
+    end,
 })
 
 -- =========================================================
@@ -1398,10 +1464,10 @@ tabFarm:CreateToggle({
     description = "Accepts NPC quests, catches stray cats, buys warung fetch orders, delivers to houses, and hands in.",
     flag = "AutoQuests",
     value = false,
-    callback = function(v) S_FLAGS.autoQuests = v end,
+    callback = function(v) S_FLAGS.autoQuests = v if not v then stopWalking() end end,
 })
-tabFarm:CreateToggle({ name = "Auto Collect Rare Cards", flag = "AutoCards", value = false, callback = function(v) S_FLAGS.autoCards = v end })
-tabFarm:CreateToggle({ name = "Auto Collect Town Gifts", flag = "AutoGifts", value = false, callback = function(v) S_FLAGS.autoGifts = v end })
+tabFarm:CreateToggle({ name = "Auto Collect Rare Cards", flag = "AutoCards", value = false, callback = function(v) S_FLAGS.autoCards = v if not v then stopWalking() end end })
+tabFarm:CreateToggle({ name = "Auto Collect Town Gifts", flag = "AutoGifts", value = false, callback = function(v) S_FLAGS.autoGifts = v if not v then stopWalking() end end })
 
 -- =========================================================
 -- TAB 4: SHOP, TOWN & BYTE
@@ -1530,7 +1596,8 @@ tabTown:CreateDropdown({
     callback = function(sel) selectedNav = sel end,
 })
 
-tabTown:CreateButton({
+local navBtnRow = tabTown:CreateGroup({ direction = "Horizontal" })
+navBtnRow:CreateButton({
     name = "Safe-Walk To Destination",
     callback = function()
         task.spawn(function()
@@ -1554,13 +1621,24 @@ tabTown:CreateButton({
             elseif selectedNav == "Es Teh Segar" then pos = getWarungPos("esteh")
             end
             if pos then
-                notify("Navigating", "Walking safely to " .. selectedNav)
-                safeWalkTo(pos, 5, 35)
-                notify("Arrived", "Reached " .. selectedNav)
+                notify("Navigating", "Gliding safely to " .. selectedNav .. " (press WASD or Stop to cancel)")
+                local arrived = safeWalkTo(pos, 5, 45)
+                if arrived then
+                    notify("Arrived", "Reached " .. selectedNav)
+                else
+                    notify("Cancelled", "Stopped walking.")
+                end
             else
                 notify("Navigation", "Destination not found.")
             end
         end)
+    end,
+})
+navBtnRow:CreateButton({
+    name = "Stop Walking",
+    callback = function()
+        stopWalking()
+        notify("Navigation", "Walking stopped.")
     end,
 })
 
@@ -1578,7 +1656,10 @@ tabTown:CreateToggle({
     description = "Walks to the selected warung and eats when the buff expires.",
     flag = "AutoWarungBuffs",
     value = false,
-    callback = function(v) S_FLAGS.autoWarungBuffs = v end,
+    callback = function(v)
+        S_FLAGS.autoWarungBuffs = v
+        if not v then stopWalking() end
+    end,
 })
 tabTown:CreateDropdown({
     name = "Preferred Warung Buff",
