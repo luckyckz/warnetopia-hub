@@ -548,8 +548,8 @@ local function findPoseForItem(itemId, view, aestheticOnly)
     local sampleChair = Catalog.BY_ID.chair_plastic
     local checks = 0
     local function tryCandidate(x, zc, r, f)
-        -- Keep entrance & operator counter aisle spacious (never crowd front counter)
-        local nearLane = (f == 1 and x < 3.1 and zc < 5.9)
+        -- Keep entrance lane + operator counter + front-to-back corridor wide open so server pathfinding never blocks
+        local nearLane = (f == 1 and x < 4.75 and zc < 5.75)
         if nearLane or isSpotBlocked(x, zc, f) then return nil end
         local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
         local k = poseKey(itemId, candPose)
@@ -574,7 +574,7 @@ local function findPoseForItem(itemId, view, aestheticOnly)
         return zAt ~= nil and view.owned[zAt] == true
     end
 
-    -- PASS 1: Aesthetic Cybercafe Layout (outer-wall aware — never treats open room seams as walls!)
+    -- PASS 1: Aesthetic Cybercafe Layout (outer-wall aware + wide nav-safe corridors)
     local preset = S_FLAGS.layoutPreset or "Cybercafe Baris Lurus"
     for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
@@ -588,78 +588,78 @@ local function findPoseForItem(itemId, view, aestheticOnly)
             local frontIsWall = not isZoneOwnedAt(midX, z.z0 - 0.5, f)
 
             if item.kind == "desk" then
-                -- 1a. Real Back Outer Wall (facing wall, uniform 1.75 spacing)
+                -- 1a. Real Back Outer Wall (facing wall, neat 1.9 spacing so chairs & paths stay wide open)
                 if backIsWall then
-                    for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
+                    for x = z.x1 - 1.25, z.x0 + 1.25, -1.9 do
                         local p = tryCandidate(x, z.z1 - 0.75, 0, f)
                         if p then return p end
                     end
                 end
                 -- 1b. Real Right Outer Wall
                 if rightIsWall then
-                    local zStart = backIsWall and (z.z1 - 2.25) or (z.z1 - 1.0)
-                    for zc = zStart, z.z0 + 1.1, -1.75 do
+                    local zStart = backIsWall and (z.z1 - 2.5) or (z.z1 - 1.25)
+                    for zc = zStart, z.z0 + 1.25, -1.9 do
                         local p = tryCandidate(z.x1 - 0.75, zc, -math.pi / 2, f)
                         if p then return p end
                     end
                 end
                 -- 1c. Real Left Outer Wall
                 if leftIsWall then
-                    local zStart = backIsWall and (z.z1 - 2.25) or (z.z1 - 1.0)
-                    for zc = zStart, z.z0 + 1.1, -1.75 do
+                    local zStart = backIsWall and (z.z1 - 2.5) or (z.z1 - 1.25)
+                    for zc = zStart, z.z0 + 1.25, -1.9 do
                         local p = tryCandidate(z.x0 + 0.75, zc, math.pi / 2, f)
                         if p then return p end
                     end
                 end
                 -- 1d. Real Front Outer Wall (in side zones like C/E away from entrance)
                 if frontIsWall and preset == "Tepi Dinding Semua" then
-                    for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
+                    for x = z.x1 - 1.25, z.x0 + 1.25, -1.9 do
                         local p = tryCandidate(x, z.z0 + 0.75, math.pi, f)
                         if p then return p end
                     end
                 end
-                -- 1e. Interior Rows (aligned to preset)
-                local xLeft = leftIsWall and (z.x0 + 2.25) or (z.x0 + 1.0)
-                local xRight = rightIsWall and (z.x1 - 2.25) or (z.x1 - 1.0)
-                local zTop = backIsWall and (z.z1 - 3.25) or (z.z1 - 1.25)
+                -- 1e. Interior Rows with generous 3.25 walking aisle (prevents server 'jalur pelanggan tertutup')
+                local xLeft = leftIsWall and (z.x0 + 2.5) or (z.x0 + 1.25)
+                local xRight = rightIsWall and (z.x1 - 2.5) or (z.x1 - 1.25)
+                local zTop = backIsWall and (z.z1 - 3.5) or (z.z1 - 1.5)
                 if preset == "Back-to-Back Island" then
-                    for zc = zTop, z.z0 + 1.75, -3.25 do
-                        for x = xRight, xLeft, -1.75 do
-                            local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc - 1.0, math.pi, f)
+                    for zc = zTop, z.z0 + 2.0, -3.5 do
+                        for x = xRight, xLeft, -1.9 do
+                            local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc - 1.1, math.pi, f)
                             if p then return p end
                         end
                     end
                 else
-                    -- Cybercafe Baris Lurus: uniform facing rows with wide 2.75 walking aisles
-                    for zc = zTop, z.z0 + 1.25, -2.75 do
-                        for x = xRight, xLeft, -1.75 do
+                    -- Cybercafe Baris Lurus: uniform facing rows with wide 3.25 walking aisles
+                    for zc = zTop, z.z0 + 1.5, -3.25 do
+                        for x = xRight, xLeft, -1.9 do
                             local p = tryCandidate(x, zc, 0, f)
                             if p then return p end
                         end
                     end
                 end
             else
-                -- Appliances, Trash Bins & Floor Decor hug REAL outer walls/corners only (never float in room seams!)
+                -- Appliances, Trash Bins & Floor Decor hug REAL outer walls/corners only (never pinch walkways)
                 if frontIsWall then
-                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.25 do
+                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.35 do
                         local p = tryCandidate(x, z.z0 + 0.65, math.pi, f)
                         if p then return p end
                     end
                 end
                 if rightIsWall then
-                    for zc = z.z0 + 0.75, z.z1 - 0.75, 1.25 do
+                    for zc = z.z0 + 0.85, z.z1 - 0.85, 1.35 do
                         local p = tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f)
                         if p then return p end
                     end
                 end
                 if leftIsWall then
-                    for zc = z.z0 + 0.75, z.z1 - 0.75, 1.25 do
+                    for zc = z.z0 + 0.85, z.z1 - 0.85, 1.35 do
                         local p = tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f)
                         if p then return p end
                     end
                 end
                 if backIsWall then
-                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.25 do
+                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.35 do
                         local p = tryCandidate(x, z.z1 - 0.65, 0, f)
                         if p then return p end
                     end
@@ -2897,7 +2897,32 @@ local function runAestheticTidy(includeAllFloor)
 
             notify("Tata Ulang Warnet", string.format("Menata %d objek ke preset '%s'...", #plan, tostring(S_FLAGS.layoutPreset)))
 
-            -- Helper: check if pose is currently valid on live floor (excluding self & self's children)
+            -- Helper: send move and wait for real PlaceResult confirmation from server
+            local placeResultRemote = Remotes:WaitForChild("PlaceResult")
+            local function sendMoveAwait(uid, id, pose)
+                local done, okRes = false, false
+                local conn
+                conn = placeResultRemote.OnClientEvent:Connect(function(res)
+                    done = true
+                    okRes = (type(res) == "table" and res.ok == true)
+                end)
+                markPlaceAttempt(id, pose)
+                sendAction("move", { uid = uid, pose = pose })
+                local t0 = os.clock()
+                while not done and (os.clock() - t0) < 1.1 and isAlive() and not tidyCancel do
+                    task.wait(0.05)
+                end
+                if conn then pcall(function() conn:Disconnect() end) end
+                if okRes then
+                    task.wait(0.12)
+                else
+                    -- Server rejected (e.g. 'jalur pelanggan akan tertutup'): block this pose briefly so next pick avoids it
+                    blockedPoseUntil[poseKey(id, pose)] = os.clock() + 20
+                end
+                return okRes
+            end
+
+            -- Helper: check if pose is currently valid on live floor (passing moving = uid to PlaceLogic)
             local function canMoveNow(curView, uid, id, pose)
                 local simObjects = {}
                 for oUid, oRec in pairs(curView.objects) do
@@ -2914,6 +2939,7 @@ local function runAestheticTidy(includeAllFloor)
                     lotCf = curView.lotCf,
                     model = curView.model,
                     top = curView.top,
+                    moving = uid,
                 }
                 local ok = PlaceLogic.validate(id, { x = pose.x, z = pose.z, r = pose.r or 0, f = pose.f or 1 }, simView)
                 if ok and Catalog.BY_ID[id] and Catalog.BY_ID[id].kind == "desk" and sampleChair then
@@ -2924,11 +2950,17 @@ local function runAestheticTidy(includeAllFloor)
                 return ok, simView
             end
 
-            -- 3. Multi-pass execution: move unblocked items first; stage blocked swaps cleanly!
+            -- 3. Multi-pass execution: move unblocked items first, await server OK, fallback to next clean slot on path reject!
             local pending = {}
-            for _, item in ipairs(plan) do table.insert(pending, item) end
+            -- Move non-desk clutter (decor/bins/appliances) to outer walls FIRST so walkways open up for desks
+            for _, item in ipairs(plan) do
+                if item.kind ~= "desk" then table.insert(pending, item) end
+            end
+            for _, item in ipairs(plan) do
+                if item.kind == "desk" then table.insert(pending, item) end
+            end
 
-            for pass = 1, 5 do
+            for pass = 1, 4 do
                 if tidyCancel or not isAlive() or #pending == 0 then break end
                 local nextPending = {}
                 local progressed = false
@@ -2941,33 +2973,33 @@ local function runAestheticTidy(includeAllFloor)
                         local dx = (item.pose.x or 0) - (rec.x or 0)
                         local dz = (item.pose.z or 0) - (rec.z or 0)
                         local dr = math.abs((item.pose.r or 0) - (rec.r or 0))
-                        if (dx * dx + dz * dz) <= 0.08 and dr <= 0.15 and (item.pose.f or 1) == (rec.f or 1) then
-                            -- Already in exact aesthetic slot!
+                        if (dx * dx + dz * dz) <= 0.12 and dr <= 0.15 and (item.pose.f or 1) == (rec.f or 1) then
                             progressed = true
                         else
                             local okNow, simView = canMoveNow(curView, item.uid, item.id, item.pose)
+                            local movedOk = false
                             if okNow then
-                                sendAction("move", { uid = item.uid, pose = item.pose })
-                                moved += 1
-                                progressed = true
-                                task.wait(0.32)
-                            else
-                                -- If later pass and still deadlocked (two objects swapping spots), park temporarily in any open spot
-                                if pass >= 2 then
-                                    local tempPose = findPoseForItem(item.id, simView, false)
-                                    if tempPose then
-                                        sendAction("move", { uid = item.uid, pose = tempPose })
-                                        progressed = true
-                                        task.wait(0.32)
-                                    end
+                                movedOk = sendMoveAwait(item.uid, item.id, item.pose)
+                                if movedOk then
+                                    moved += 1
+                                    progressed = true
                                 end
-                                table.insert(nextPending, item)
+                            end
+                            if not movedOk then
+                                -- Try an alternative clean aesthetic slot immediately so server path-check never stalls the item
+                                local altPose = findPoseForItem(item.id, simView, true)
+                                if altPose and sendMoveAwait(item.uid, item.id, altPose) then
+                                    moved += 1
+                                    progressed = true
+                                else
+                                    table.insert(nextPending, item)
+                                end
                             end
                         end
                     end
                 end
                 pending = nextPending
-                if not progressed and pass >= 3 then break end
+                if not progressed then break end
             end
             failed = #pending
         end)
