@@ -4798,7 +4798,24 @@ navBtnRow:CreateButton({
     end,
 })
 
-tabTown:CreateSection({ name = "Auto Warung Buffs" })
+tabTown:CreateSection({ name = "Auto Warung Buffs (Remote — Tanpa Jalan)" })
+
+local function openWarungRemote(warungId)
+    local w = findWindowsRef()
+    if not w or not w.openWarung then
+        notify("Remote Warung", "Controller UI game belum siap.")
+        return
+    end
+    local origWatch = w.watchDistance
+    w.watchDistance = function() end
+    local ok, err = pcall(function()
+        w:openWarung(warungId)
+    end)
+    w.watchDistance = origWatch
+    if not ok then
+        notify("Remote Warung Error", tostring(err))
+    end
+end
 
 local WARUNG_BUFF_MAP = {
     ["XP +30% (Nasi Rendang)"] = { warung = "padang", item = "nasi_rendang", buff = "smart", price = 25000 },
@@ -4808,13 +4825,12 @@ local WARUNG_BUFF_MAP = {
 }
 
 tabTown:CreateToggle({
-    name = "Auto Eat Warung Buff",
-    description = "Walks to the selected warung and eats when the buff expires.",
+    name = "Auto Eat Warung Buff (Remote)",
+    description = "Otomatis makan buff pilihan langsung dari warnet saat buff habis (tanpa jalan).",
     flag = "AutoWarungBuffs",
     value = false,
     callback = function(v)
         S_FLAGS.autoWarungBuffs = v
-        if not v then stopWalking() end
     end,
 })
 tabTown:CreateDropdown({
@@ -4824,18 +4840,21 @@ tabTown:CreateDropdown({
     flag = "WarungBuffChoice",
     callback = function(v) S_FLAGS.warungBuffChoice = v end,
 })
-tabTown:CreateButton({
-    name = "Eat Selected Buff Now",
+local warungRow = tabTown:CreateGroup({ direction = "Horizontal" })
+warungRow:CreateButton({
+    name = "Makan Buff Sekarang (Remote)",
     callback = function()
-        task.spawn(function()
-            local cfg = WARUNG_BUFF_MAP[S_FLAGS.warungBuffChoice]
-            if not cfg then return end
-            local wPos = getWarungPos(cfg.warung)
-            if wPos and safeWalkTo(wPos, 7, 30) then
-                sendAction("eat", { warung = cfg.warung, item = cfg.item })
-                notify("Warung Buff", "Ate " .. cfg.item .. "!")
-            end
-        end)
+        local cfg = WARUNG_BUFF_MAP[S_FLAGS.warungBuffChoice]
+        if not cfg then return end
+        sendAction("eat", { warung = cfg.warung, item = cfg.item })
+        notify("Warung Buff (Remote)", "Makan " .. cfg.item .. " langsung dari warnet!")
+    end,
+})
+warungRow:CreateButton({
+    name = "Buka UI Warung (Remote)",
+    callback = function()
+        local cfg = WARUNG_BUFF_MAP[S_FLAGS.warungBuffChoice]
+        openWarungRemote(cfg and cfg.warung or "padang")
     end,
 })
 
@@ -6126,12 +6145,9 @@ task.spawn(function()
                         end
                     end
                     if not hasBuff then
-                        local wPos = getWarungPos(cfg.warung)
-                        if wPos and safeWalkTo(wPos, 7, 30) then
-                            sendAction("eat", { warung = cfg.warung, item = cfg.item })
-                            notify("Auto Buff", "Ate " .. cfg.item .. " for " .. cfg.buff .. " buff!")
-                            task.wait(0.4)
-                        end
+                        sendAction("eat", { warung = cfg.warung, item = cfg.item })
+                        notify("Auto Buff (Remote)", "Makan " .. cfg.item .. " (" .. cfg.buff .. ") dari warnet!")
+                        task.wait(0.4)
                     end
                 end
             end
