@@ -493,7 +493,7 @@ local function buildPlaceView()
     }
 end
 
-local function findPoseForItem(itemId, view)
+local function findPoseForItem(itemId, view, aestheticOnly)
     local item = Catalog.BY_ID[itemId]
     if not item or not view then return nil end
 
@@ -520,16 +520,16 @@ local function findPoseForItem(itemId, view)
         return nil
     end
 
-    if noPoseUntil[itemId] and os.clock() < noPoseUntil[itemId] then
+    if not aestheticOnly and noPoseUntil[itemId] and os.clock() < noPoseUntil[itemId] then
         return nil
     end
 
     if item.place == "wall" then
         for _, surf in ipairs(view.surfaces) do
             if view.owned[surf.zid] then
-                -- Even 1.5-unit spacing along walls so AC & decor look neat, not jammed together
-                for _, step in ipairs({ 1.5, 0.75 }) do
-                    for c = surf.a + 0.6, surf.b - 0.6, step do
+                -- Even 1.6-unit spacing along walls so AC & decor look neat, not jammed together
+                for _, step in ipairs({ 1.6, 0.8 }) do
+                    for c = surf.a + 0.65, surf.b - 0.65, step do
                         local res = PlaceLogic.wall(item, surf, c, item.mountY or 1.6, view)
                         if res and res.ok and res.pose then
                             local k = poseKey(itemId, res.pose)
@@ -541,14 +541,15 @@ local function findPoseForItem(itemId, view)
                 end
             end
         end
-        noPoseUntil[itemId] = os.clock() + 8
+        if not aestheticOnly then noPoseUntil[itemId] = os.clock() + 8 end
         return nil
     end
 
     local sampleChair = Catalog.BY_ID.chair_plastic
     local checks = 0
     local function tryCandidate(x, zc, r, f)
-        local nearLane = (f == 1 and x < 2.85 and zc < 5.65)
+        -- Keep entrance & operator counter aisle spacious (never crowd front counter)
+        local nearLane = (f == 1 and x < 3.1 and zc < 5.9)
         if nearLane or isSpotBlocked(x, zc, f) then return nil end
         local candPose = { x = x, z = zc, r = r, f = (f > 1) and f or nil }
         local k = poseKey(itemId, candPose)
@@ -567,56 +568,58 @@ local function findPoseForItem(itemId, view)
         return ok and candPose or nil
     end
 
-    -- PASS 1: Aesthetic Symmetric Layout (neat wall-aligned rows + clean center aisles)
+    -- PASS 1: Aesthetic Cybercafe Layout (uniform wall rows + wide aisles + symmetric back-to-back islands)
     for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
             if item.kind == "desk" then
-                -- 1a. Back wall row (uniform facing toward back wall, 1.75 spacing)
-                for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
-                    local p = tryCandidate(x, z.z1 - 0.75, 0, f)
+                -- 1a. Back wall row (uniform facing wall, neat 1.85 spacing)
+                for x = z.x1 - 1.05, z.x0 + 1.05, -1.85 do
+                    local p = tryCandidate(x, z.z1 - 0.78, 0, f)
                     if p then return p end
                 end
-                -- 1b. Right wall column (facing right wall, 1.75 spacing)
-                for zc = z.z1 - 1.0, z.z0 + 1.0, -1.75 do
-                    local p = tryCandidate(z.x1 - 0.75, zc, -math.pi / 2, f)
+                -- 1b. Right wall column (facing right wall, corner inset 2.15 to avoid back-row clash)
+                for zc = z.z1 - 2.15, z.z0 + 1.15, -1.85 do
+                    local p = tryCandidate(z.x1 - 0.78, zc, -math.pi / 2, f)
                     if p then return p end
                 end
-                -- 1c. Left wall column (facing left wall, 1.75 spacing)
-                for zc = z.z1 - 1.0, z.z0 + 1.0, -1.75 do
-                    local p = tryCandidate(z.x0 + 0.75, zc, math.pi / 2, f)
+                -- 1c. Left wall column (facing left wall, corner inset 2.15)
+                for zc = z.z1 - 2.15, z.z0 + 1.15, -1.85 do
+                    local p = tryCandidate(z.x0 + 0.78, zc, math.pi / 2, f)
                     if p then return p end
                 end
-                -- 1d. Neat interior rows with wide walking aisle between rows (spacing 2.75 in Z, 1.75 in X)
-                for zc = z.z1 - 3.5, z.z0 + 1.5, -2.75 do
-                    for x = z.x1 - 1.25, z.x0 + 1.25, -1.75 do
-                        local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc, math.pi, f)
+                -- 1d. Symmetric back-to-back island rows with generous 3.25 walkway aisles
+                for zc = z.z1 - 3.6, z.z0 + 1.8, -3.25 do
+                    for x = z.x1 - 2.2, z.x0 + 2.2, -1.85 do
+                        local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc - 1.15, math.pi, f)
                         if p then return p end
                     end
                 end
             else
-                -- Appliances & facilities hug zone walls/corners neatly (never clutter center aisle)
-                for x = z.x1 - 0.75, z.x0 + 0.75, -1.25 do
-                    local p = tryCandidate(x, z.z1 - 0.65, 0, f) or tryCandidate(x, z.z0 + 0.65, math.pi, f)
+                -- Appliances & facilities hug corners/walls cleanly (never clutter center walkway)
+                for x = z.x0 + 0.75, z.x1 - 0.75, 1.35 do
+                    local p = tryCandidate(x, z.z0 + 0.65, math.pi, f) or tryCandidate(x, z.z1 - 0.65, 0, f)
                     if p then return p end
                 end
-                for zc = z.z1 - 0.75, z.z0 + 0.75, -1.25 do
-                    local p = tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f) or tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f)
+                for zc = z.z0 + 0.85, z.z1 - 0.85, 1.35 do
+                    local p = tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f) or tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f)
                     if p then return p end
                 end
             end
         end
     end
 
-    -- PASS 2: Fallback back-to-front grid scan only if all aesthetic row slots are filled
+    if aestheticOnly then return nil end
+
+    -- PASS 2: Clean 1.0-grid fallback (never chaotic 0.5 jagged offsets)
     local rots = { 0, -math.pi / 2, math.pi / 2, math.pi }
     for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
-            for zc = z.z1 - 0.5, z.z0 + 0.5, -0.5 do
-                for x = z.x1 - 0.5, z.x0 + 0.5, -0.5 do
+            for zc = z.z1 - 0.75, z.z0 + 0.75, -1.0 do
+                for x = z.x1 - 0.75, z.x0 + 0.75, -1.0 do
                     for _, r in ipairs(rots) do
                         local p = tryCandidate(x, zc, r, f)
                         if p then return p end
@@ -710,11 +713,18 @@ local function getUnlockedByKind(kind, maxLevel, snap)
     return list
 end
 
+local function isRareItem(item)
+    if not item then return false end
+    if Catalog.isMahakarya and Catalog.isMahakarya(item.id) then return true end
+    return item.rarity == "langka" or item.rarity == "sangat_langka" or item.secret == true
+end
+
 local function itemScore(item)
     if not item then return 0 end
     local rareBonus = (Catalog.isMahakarya and Catalog.isMahakarya(item.id) and 3000000)
         or (item.rarity == "sangat_langka" and 2000000)
         or (item.rarity == "langka" and 1000000)
+        or (item.secret and 1500000)
         or 0
     return effectiveTier(item) * 10000000 + rareBonus + (item.price or 0)
 end
@@ -794,6 +804,7 @@ S_FLAGS = {
 
     -- Performance & Visuals
     showOpsBar = true,
+    uiLayoutMode = "Auto (Responsive)",
     noTexture = false,
     disable3DRender = false,
     hideCrowds = false,
@@ -809,24 +820,24 @@ S_FLAGS = {
 }
 
 -- =========================================================
--- WARNETOPIA STUDIO UI (v5.0 Bespoke Engine, Zero Rayfield)
--- Palette: Deep Slate #0B0F14 / #131B26 + Deep Teal #0F766E / #14B8A6
+-- WARNETOPIA STUDIO UI (v6.0 Bespoke Engine — Smoked Charcoal)
+-- Palette: Smoked Charcoal #141518 / #1E2025 + Warm Amber #C8955A
 -- =========================================================
 local THEME = {
-    Bg = Color3.fromRGB(11, 15, 20),        -- #0B0F14
-    Sidebar = Color3.fromRGB(15, 21, 29),   -- #0F151D
-    Header = Color3.fromRGB(14, 19, 27),    -- #0E131B
-    Card = Color3.fromRGB(19, 27, 38),      -- #131B26
-    Control = Color3.fromRGB(24, 34, 48),   -- #182230
-    Hover = Color3.fromRGB(30, 43, 60),     -- #1E2B3C
-    Border = Color3.fromRGB(30, 41, 59),    -- #1E293B
-    Accent = Color3.fromRGB(15, 118, 110),  -- #0F766E (5.5:1 w/ white)
-    AccentHi = Color3.fromRGB(20, 184, 166),-- #14B8A6
-    Text = Color3.fromRGB(241, 245, 249),   -- #F1F5F9 (16.4:1)
-    Muted = Color3.fromRGB(148, 163, 184),  -- #94A3B8 (6.5:1)
-    Emerald = Color3.fromRGB(16, 185, 129), -- #10B981
-    Amber = Color3.fromRGB(245, 158, 11),   -- #F59E0B
-    Crimson = Color3.fromRGB(239, 68, 68),  -- #EF4444
+    Bg = Color3.fromRGB(18, 19, 22),        -- #121316 (outer shell)
+    Sidebar = Color3.fromRGB(27, 29, 34),   -- #1B1D22 (floating sidebar panel)
+    Header = Color3.fromRGB(27, 29, 34),    -- #1B1D22 (floating top bar)
+    Card = Color3.fromRGB(30, 32, 38),      -- #1E2026 (solid matte card)
+    Control = Color3.fromRGB(40, 43, 50),   -- #282B32 (inputs / buttons / inactive)
+    Hover = Color3.fromRGB(52, 56, 65),     -- #343841 (hover / active pill)
+    Border = Color3.fromRGB(72, 77, 88),    -- #484D58 (crisp hairline stroke)
+    Accent = Color3.fromRGB(184, 134, 78),  -- #B8864E (Warm Amber CTA / active)
+    AccentHi = Color3.fromRGB(217, 168, 108),-- #D9A86C (Warm Sand highlight)
+    Text = Color3.fromRGB(243, 244, 246),   -- #F3F4F6 (high contrast primary)
+    Muted = Color3.fromRGB(156, 163, 175),  -- #9CA3AF (secondary labels)
+    Emerald = Color3.fromRGB(52, 211, 153), -- #34D399 (real active/done state)
+    Amber = Color3.fromRGB(245, 158, 11),   -- #F59E0B (real warning/hold state)
+    Crimson = Color3.fromRGB(239, 68, 68),  -- #EF4444 (close/destructive)
 }
 
 local function tw(inst, props, dur)
@@ -885,27 +896,40 @@ local function createStudioWindow(opts)
         end)
     end
 
-    -- Main Window Frame
+    -- Responsive Layout State (single table to preserve Luau local registers)
+    local uiState = {
+        mode = "desktop",
+        groups = {},
+        statCards = {},
+        toggleRows = {},
+        buttons = {},
+        pages = {},
+    }
+
+    -- Main Window Frame (Smoked Charcoal floating shell, subtle translucency on shell only)
     local main = Instance.new("Frame")
     main.Name = "MainWindow"
     main.AnchorPoint = Vector2.new(0.5, 0.5)
     main.Position = UDim2.fromScale(0.5, 0.5)
     main.Size = UDim2.fromOffset(720, 480)
     main.BackgroundColor3 = THEME.Bg
+    main.BackgroundTransparency = 0.08
     main.BorderSizePixel = 0
     main.ClipsDescendants = true
     main.Active = true
     main.Parent = sg
-    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 10)
+    Instance.new("UICorner", main).CornerRadius = UDim.new(0, 14)
     local mainStroke = Instance.new("UIStroke", main)
     mainStroke.Color = THEME.Border
+    mainStroke.Transparency = 0.35
     mainStroke.Thickness = 1
 
-    -- Top Header (46px)
+    -- Top Header (floating dark smoked bar with real quick-filter search)
     local header = Instance.new("Frame")
     header.Name = "Header"
     header.Size = UDim2.new(1, 0, 0, 46)
     header.BackgroundColor3 = THEME.Header
+    header.BackgroundTransparency = 0.05
     header.BorderSizePixel = 0
     header.Parent = main
 
@@ -913,14 +937,16 @@ local function createStudioWindow(opts)
     hDiv.Size = UDim2.new(1, 0, 0, 1)
     hDiv.Position = UDim2.new(0, 0, 1, -1)
     hDiv.BackgroundColor3 = THEME.Border
+    hDiv.BackgroundTransparency = 0.45
     hDiv.BorderSizePixel = 0
     hDiv.Parent = header
 
     local titleLbl = Instance.new("TextLabel")
-    titleLbl.Position = UDim2.fromOffset(16, 6)
-    titleLbl.Size = UDim2.fromOffset(220, 18)
+    titleLbl.Position = UDim2.fromOffset(14, 7)
+    titleLbl.Size = UDim2.new(0.45, 0, 0, 18)
     titleLbl.BackgroundTransparency = 1
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
+    titleLbl.TextTruncate = Enum.TextTruncate.AtEnd
     titleLbl.Font = Enum.Font.GothamBold
     titleLbl.TextSize = 14
     titleLbl.TextColor3 = THEME.Text
@@ -928,21 +954,48 @@ local function createStudioWindow(opts)
     titleLbl.Parent = header
 
     local subLbl = Instance.new("TextLabel")
-    subLbl.Position = UDim2.fromOffset(16, 24)
-    subLbl.Size = UDim2.fromOffset(380, 14)
+    subLbl.Position = UDim2.fromOffset(14, 25)
+    subLbl.Size = UDim2.new(0.45, 0, 0, 14)
     subLbl.BackgroundTransparency = 1
     subLbl.TextXAlignment = Enum.TextXAlignment.Left
+    subLbl.TextTruncate = Enum.TextTruncate.AtEnd
     subLbl.Font = Enum.Font.Gotham
-    subLbl.TextSize = 11
+    subLbl.TextSize = 10
     subLbl.TextColor3 = THEME.Muted
-    subLbl.Text = opts.subtitle or "v5.0 | RightShift untuk buka/tutup"
+    subLbl.Text = opts.subtitle or "v6.0 | RightShift untuk buka/tutup"
     subLbl.Parent = header
+
+    -- Real Quick-Filter Search Box (Timely pill search bar in header; filters current tab live)
+    local searchBox = Instance.new("TextBox")
+    searchBox.Name = "QuickSearch"
+    searchBox.AnchorPoint = Vector2.new(1, 0.5)
+    searchBox.Position = UDim2.new(1, -88, 0.5, 0)
+    searchBox.Size = UDim2.fromOffset(180, 28)
+    searchBox.BackgroundColor3 = THEME.Control
+    searchBox.PlaceholderText = "Filter fitur..."
+    searchBox.PlaceholderColor3 = THEME.Muted
+    searchBox.Text = ""
+    searchBox.TextColor3 = THEME.Text
+    searchBox.Font = Enum.Font.Gotham
+    searchBox.TextSize = 11
+    searchBox.TextXAlignment = Enum.TextXAlignment.Left
+    searchBox.ClearTextOnFocus = false
+    searchBox.BorderSizePixel = 0
+    searchBox.Parent = header
+    Instance.new("UICorner", searchBox).CornerRadius = UDim.new(1, 0)
+    local sbPad = Instance.new("UIPadding", searchBox)
+    sbPad.PaddingLeft = UDim.new(0, 12)
+    sbPad.PaddingRight = UDim.new(0, 10)
+    local sbStroke = Instance.new("UIStroke", searchBox)
+    sbStroke.Color = THEME.Border
+    sbStroke.Transparency = 0.4
+    sbStroke.Thickness = 1
 
     local function makeHeaderBtn(text, xOffset, bg, hoverBg, onClick)
         local b = Instance.new("TextButton")
         b.AnchorPoint = Vector2.new(1, 0.5)
-        b.Position = UDim2.new(1, xOffset, 0.5, 0)
-        b.Size = UDim2.fromOffset(28, 26)
+        b.Position = UDim2.new(1, xOffset, 0.5, 1)
+        b.Size = UDim2.fromOffset(30, 28)
         b.BackgroundColor3 = bg
         b.Text = text
         b.TextColor3 = THEME.Text
@@ -950,17 +1003,22 @@ local function createStudioWindow(opts)
         b.TextSize = 12
         b.AutoButtonColor = false
         b.Parent = header
-        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 7)
+        local bs = Instance.new("UIStroke", b)
+        bs.Color = THEME.Border
+        bs.Thickness = 1
         b.MouseEnter:Connect(function() tw(b, { BackgroundColor3 = hoverBg }, 0.12) end)
         b.MouseLeave:Connect(function() tw(b, { BackgroundColor3 = bg }, 0.12) end)
+        b.MouseButton1Down:Connect(function() b.BackgroundColor3 = hoverBg end)
+        b.MouseButton1Up:Connect(function() tw(b, { BackgroundColor3 = bg }, 0.12) end)
         b.MouseButton1Click:Connect(onClick)
         return b
     end
 
-    makeHeaderBtn("-", -44, THEME.Control, THEME.Hover, function()
+    local minBtn = makeHeaderBtn("-", -48, THEME.Control, THEME.Hover, function()
         main.Visible = false
     end)
-    makeHeaderBtn("X", -10, THEME.Control, THEME.Crimson, function()
+    local closeBtn = makeHeaderBtn("X", -10, THEME.Control, THEME.Crimson, function()
         main.Visible = false
     end)
 
@@ -1128,20 +1186,258 @@ local function createStudioWindow(opts)
         if sg and sg.Parent then sg:Destroy() end
     end
 
+    local function applySearchFilter()
+        if not activeTab or not activeTab.page then return end
+        local q = string.lower((searchBox.Text or ""):gsub("^%s+", ""):gsub("%s+$", ""))
+        for _, ch in ipairs(activeTab.page:GetChildren()) do
+            if ch:IsA("GuiObject") then
+                if q == "" then
+                    ch.Visible = true
+                else
+                    local matched = false
+                    if ch:IsA("TextButton") or ch:IsA("TextLabel") then
+                        if string.find(string.lower(ch.Text or ""), q, 1, true) then matched = true end
+                    end
+                    if not matched then
+                        for _, desc in ipairs(ch:GetDescendants()) do
+                            if (desc:IsA("TextLabel") or desc:IsA("TextButton")) and string.find(string.lower(desc.Text or ""), q, 1, true) then
+                                matched = true
+                                break
+                            end
+                        end
+                    end
+                    ch.Visible = matched
+                end
+            end
+        end
+    end
+    searchBox:GetPropertyChangedSignal("Text"):Connect(applySearchFilter)
+
     local function selectTab(tRec)
+        local isMob = (uiState.mode == "mobile")
         for _, rec in ipairs(tabs) do
             local isSel = (rec == tRec)
             rec.page.Visible = isSel
             tw(rec.btn, {
-                BackgroundColor3 = isSel and THEME.Card or THEME.Sidebar,
+                BackgroundColor3 = isSel and THEME.Hover or (isMob and THEME.Control or THEME.Sidebar),
                 TextColor3 = isSel and THEME.Text or THEME.Muted,
             }, 0.14)
-            rec.indicator.Visible = isSel
+            rec.btn.Font = isSel and Enum.Font.GothamBold or Enum.Font.GothamMedium
+            rec.indicator.Visible = false
         end
         activeTab = tRec
+        applySearchFilter()
     end
 
-    local function attachBuilderMethods(container, isRow)
+    local function reflowGroup(gRec)
+        local isMob = (uiState.mode == "mobile")
+        local n = #gRec.items
+        if n == 0 then return end
+        local stackVert = gRec.isRow and isMob and (not gRec.keepRowOnMobile) and (n >= 2)
+        gRec.layout.FillDirection = (gRec.isRow and not stackVert) and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
+        gRec.layout.Padding = UDim.new(0, isMob and 6 or 8)
+        local pad = isMob and 6 or 8
+        for _, item in ipairs(gRec.items) do
+            if gRec.isRow and not stackVert then
+                local frac = 1 / n
+                local pxOff = -math.ceil((pad * (n - 1)) / n)
+                item.frame.Size = UDim2.new(frac, pxOff, 0, item.isStat and (isMob and 50 or 56) or (isMob and 40 or 34))
+            else
+                item.frame.Size = UDim2.new(1, 0, 0, item.isStat and (isMob and 50 or 56) or (isMob and 40 or 34))
+            end
+        end
+    end
+
+    local function applyResponsiveLayout(forceCenter)
+        pcall(function()
+            local cam = workspace.CurrentCamera
+            local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+            if vp.X <= 0 or vp.Y <= 0 then vp = Vector2.new(1280, 720) end
+
+            local forced = S_FLAGS.uiLayoutMode or "Auto (Responsive)"
+            local mode = "desktop"
+            if forced == "Mobile Compact" then
+                mode = "mobile"
+            elseif forced == "Tablet" then
+                mode = "tablet"
+            elseif forced == "Desktop" then
+                mode = "desktop"
+            else
+                if vp.X < 700 or vp.Y < 470 then
+                    mode = "mobile"
+                elseif vp.X < 940 or vp.Y < 560 then
+                    mode = "tablet"
+                else
+                    mode = "desktop"
+                end
+            end
+            uiState.mode = mode
+            local isMob = (mode == "mobile")
+            local isTab = (mode == "tablet")
+
+            -- 1. Window size & safe-area positioning (never overflows phone or overlaps Ops Bar)
+            local opsReserve = S_FLAGS.showOpsBar and (isMob and 44 or 52) or 12
+            local winW, winH
+            if isMob then
+                winW = math.floor(math.clamp(vp.X - 16, 280, 560))
+                winH = math.floor(math.clamp(vp.Y - opsReserve - 14, 210, 410))
+            elseif isTab then
+                winW = math.floor(math.clamp(vp.X - 28, 560, 680))
+                winH = math.floor(math.clamp(vp.Y - opsReserve - 20, 340, 445))
+            else
+                winW = math.min(720, math.floor(vp.X - 32))
+                winH = math.min(480, math.floor(vp.Y - opsReserve - 24))
+            end
+            main.Size = UDim2.fromOffset(winW, winH)
+
+            if forceCenter or isMob then
+                local centerY = math.floor(opsReserve + (vp.Y - opsReserve) * 0.5)
+                centerY = math.clamp(centerY, math.floor(opsReserve + winH * 0.5 + 2), math.max(math.floor(opsReserve + winH * 0.5 + 2), math.floor(vp.Y - winH * 0.5 - 6)))
+                main.Position = UDim2.new(0.5, 0, 0, centerY)
+            end
+
+            -- 2. Header compact scaling
+            local hdrH = isMob and 38 or 46
+            header.Size = UDim2.new(1, 0, 0, hdrH)
+            body.Position = UDim2.fromOffset(0, hdrH)
+            body.Size = UDim2.new(1, 0, 1, -hdrH)
+            titleLbl.TextSize = isMob and 13 or 14
+            local hideSub = isMob and (winW < 420)
+            subLbl.Visible = not hideSub
+            titleLbl.Position = hideSub and UDim2.fromOffset(12, 10) or UDim2.fromOffset(14, isMob and 4 or 7)
+            subLbl.Position = UDim2.fromOffset(14, isMob and 20 or 25)
+            subLbl.TextSize = isMob and 10 or 11
+            local hbSz = isMob and 30 or 28
+            minBtn.Size = UDim2.fromOffset(hbSz, hbSz)
+            closeBtn.Size = UDim2.fromOffset(hbSz, hbSz)
+            minBtn.Position = UDim2.new(1, -(hbSz + 18), 0.5, 0)
+            closeBtn.Position = UDim2.new(1, -10, 0.5, 0)
+            local showSearch = (winW >= 460)
+            searchBox.Visible = showSearch
+            if showSearch then
+                local sw = isMob and 126 or (isTab and 155 or 190)
+                searchBox.Size = UDim2.fromOffset(sw, isMob and 26 or 28)
+                searchBox.Position = UDim2.new(1, -(hbSz * 2 + 28), 0.5, 0)
+            end
+
+            -- 3. Navigation Reflow: horizontal pill strip on Mobile, narrower rail on Tablet, full rail on Desktop
+            if isMob then
+                local navH = 40
+                sidebar.Size = UDim2.new(1, 0, 0, navH)
+                sidebar.Position = UDim2.fromOffset(0, 0)
+                sDiv.Size = UDim2.new(1, 0, 0, 1)
+                sDiv.Position = UDim2.new(0, 0, 1, -1)
+                creditLbl.Visible = false
+
+                navScroll.Size = UDim2.new(1, 0, 1, -1)
+                navScroll.ScrollingDirection = Enum.ScrollingDirection.X
+                navScroll.AutomaticCanvasSize = Enum.AutomaticSize.X
+                navScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+                navScroll.ScrollBarThickness = 0
+                navPad.PaddingTop = UDim.new(0, 5)
+                navPad.PaddingBottom = UDim.new(0, 5)
+                navPad.PaddingLeft = UDim.new(0, 8)
+                navPad.PaddingRight = UDim.new(0, 8)
+                navList.FillDirection = Enum.FillDirection.Horizontal
+                navList.VerticalAlignment = Enum.VerticalAlignment.Center
+                navList.Padding = UDim.new(0, 6)
+
+                pagesHost.Position = UDim2.fromOffset(0, navH)
+                pagesHost.Size = UDim2.new(1, 0, 1, -navH)
+            else
+                local sideW = isTab and 128 or 152
+                sidebar.Size = UDim2.new(0, sideW, 1, 0)
+                sidebar.Position = UDim2.fromOffset(0, 0)
+                sDiv.Size = UDim2.new(0, 1, 1, 0)
+                sDiv.Position = UDim2.new(1, -1, 0, 0)
+                creditLbl.Visible = true
+
+                navScroll.Size = UDim2.new(1, 0, 1, -28)
+                navScroll.ScrollingDirection = Enum.ScrollingDirection.Y
+                navScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
+                navScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+                navScroll.ScrollBarThickness = 2
+                navPad.PaddingTop = UDim.new(0, 10)
+                navPad.PaddingBottom = UDim.new(0, 6)
+                navPad.PaddingLeft = UDim.new(0, 8)
+                navPad.PaddingRight = UDim.new(0, 8)
+                navList.FillDirection = Enum.FillDirection.Vertical
+                navList.VerticalAlignment = Enum.VerticalAlignment.Top
+                navList.Padding = UDim.new(0, 4)
+
+                pagesHost.Position = UDim2.fromOffset(sideW, 0)
+                pagesHost.Size = UDim2.new(1, -sideW, 1, 0)
+            end
+
+            -- 4. Update tab buttons to pill style on mobile / sidebar rows on desktop
+            for _, rec in ipairs(tabs) do
+                if isMob then
+                    rec.btn.AutomaticSize = Enum.AutomaticSize.X
+                    rec.btn.Size = UDim2.fromOffset(0, 30)
+                    rec.btn.Text = rec.rawName
+                    rec.btn.TextXAlignment = Enum.TextXAlignment.Center
+                    rec.btn.TextSize = 11
+                    rec.pillPad.PaddingLeft = UDim.new(0, 11)
+                    rec.pillPad.PaddingRight = UDim.new(0, 11)
+                    rec.indicator.Visible = false
+                else
+                    rec.btn.AutomaticSize = Enum.AutomaticSize.None
+                    rec.btn.Size = UDim2.new(1, 0, 0, 34)
+                    rec.btn.Text = "   " .. rec.rawName
+                    rec.btn.TextXAlignment = Enum.TextXAlignment.Left
+                    rec.btn.TextSize = isTab and 11 or 12
+                    rec.pillPad.PaddingLeft = UDim.new(0, 0)
+                    rec.pillPad.PaddingRight = UDim.new(0, 0)
+                end
+            end
+            if activeTab then selectTab(activeTab) end
+
+            -- 5. Page padding, groups, touch heights & toast width
+            local pPadX = isMob and 8 or (isTab and 11 or 14)
+            local pPadY = isMob and 8 or 12
+            for _, pRec in ipairs(uiState.pages) do
+                pRec.pad.PaddingTop = UDim.new(0, pPadY)
+                pRec.pad.PaddingBottom = UDim.new(0, isMob and 14 or 16)
+                pRec.pad.PaddingLeft = UDim.new(0, pPadX)
+                pRec.pad.PaddingRight = UDim.new(0, pPadX)
+                pRec.list.Padding = UDim.new(0, isMob and 6 or 8)
+            end
+            for _, gRec in ipairs(uiState.groups) do
+                reflowGroup(gRec)
+            end
+            for _, stRec in ipairs(uiState.statCards) do
+                stRec.valLbl.TextSize = isMob and 15 or 18
+                stRec.nameLbl.TextSize = isMob and 10 or 11
+            end
+            for _, tgRec in ipairs(uiState.toggleRows) do
+                tgRec.row.Size = UDim2.new(1, 0, 0, tgRec.hasDesc and (isMob and 54 or 50) or (isMob and 42 or 38))
+            end
+            for _, btnRec in ipairs(uiState.buttons) do
+                if not btnRec.inGroup then
+                    btnRec.btn.Size = UDim2.new(1, 0, 0, isMob and 40 or 34)
+                end
+            end
+            toastHost.Size = UDim2.fromOffset(math.min(isMob and 250 or 300, math.floor(vp.X - 24)), isMob and 180 or 260)
+        end)
+    end
+
+    winObj.RefreshLayout = function(_, forceCenter)
+        applyResponsiveLayout(forceCenter)
+    end
+
+    local function bindViewportSignal(cam)
+        if not cam then return end
+        trackConn(cam:GetPropertyChangedSignal("ViewportSize"), function()
+            applyResponsiveLayout(false)
+        end)
+    end
+    bindViewportSignal(workspace.CurrentCamera)
+    trackConn(workspace:GetPropertyChangedSignal("CurrentCamera"), function()
+        bindViewportSignal(workspace.CurrentCamera)
+        applyResponsiveLayout(false)
+    end)
+
+    local function attachBuilderMethods(container, isRow, groupRec)
         local api = {}
         local orderCounter = 0
         local function nextOrder()
@@ -1150,16 +1446,30 @@ local function createStudioWindow(opts)
         end
 
         function api:CreateSection(sOpts)
+            local wrap = Instance.new("Frame")
+            wrap.LayoutOrder = nextOrder()
+            wrap.Size = UDim2.new(1, 0, 0, 24)
+            wrap.BackgroundTransparency = 1
+            wrap.Parent = container
+
             local lbl = Instance.new("TextLabel")
-            lbl.LayoutOrder = nextOrder()
-            lbl.Size = UDim2.new(1, 0, 0, 22)
+            lbl.Size = UDim2.new(1, 0, 0, 18)
+            lbl.Position = UDim2.fromOffset(0, 2)
             lbl.BackgroundTransparency = 1
             lbl.TextXAlignment = Enum.TextXAlignment.Left
             lbl.Font = Enum.Font.GothamBold
             lbl.TextSize = 11
             lbl.TextColor3 = THEME.AccentHi
             lbl.Text = string.upper(tostring(sOpts.name or ""))
-            lbl.Parent = container
+            lbl.Parent = wrap
+
+            local line = Instance.new("Frame")
+            line.Size = UDim2.new(1, 0, 0, 1)
+            line.Position = UDim2.new(0, 0, 1, -1)
+            line.BackgroundColor3 = THEME.Border
+            line.BackgroundTransparency = 0.35
+            line.BorderSizePixel = 0
+            line.Parent = wrap
             return lbl
         end
 
@@ -1170,11 +1480,20 @@ local function createStudioWindow(opts)
             grp.AutomaticSize = Enum.AutomaticSize.Y
             grp.BackgroundTransparency = 1
             grp.Parent = container
+            local isHoriz = gOpts and gOpts.direction == "Horizontal"
             local gl = Instance.new("UIListLayout", grp)
-            gl.FillDirection = (gOpts and gOpts.direction == "Horizontal") and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
+            gl.FillDirection = isHoriz and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical
             gl.Padding = UDim.new(0, 8)
             gl.SortOrder = Enum.SortOrder.LayoutOrder
-            return attachBuilderMethods(grp, gOpts and gOpts.direction == "Horizontal")
+            local gRec = {
+                frame = grp,
+                layout = gl,
+                isRow = isHoriz,
+                keepRowOnMobile = (gOpts and gOpts.keepRowOnMobile == true) or false,
+                items = {},
+            }
+            table.insert(uiState.groups, gRec)
+            return attachBuilderMethods(grp, isHoriz, gRec)
         end
 
         function api:CreateStat(sOpts)
@@ -1203,11 +1522,19 @@ local function createStudioWindow(opts)
             valLbl.Size = UDim2.new(1, -24, 0, 24)
             valLbl.BackgroundTransparency = 1
             valLbl.TextXAlignment = Enum.TextXAlignment.Left
+            valLbl.TextTruncate = Enum.TextTruncate.AtEnd
             valLbl.Font = Enum.Font.GothamBold
             valLbl.TextSize = 18
             valLbl.TextColor3 = THEME.Text
             valLbl.Text = fmtCompact(sOpts.value or 0, sOpts.prefix, sOpts.suffix)
             valLbl.Parent = card
+
+            table.insert(uiState.statCards, { card = card, nameLbl = nameLbl, valLbl = valLbl })
+            if groupRec then
+                groupRec.keepRowOnMobile = true
+                table.insert(groupRec.items, { frame = card, isStat = true })
+                reflowGroup(groupRec)
+            end
 
             return {
                 Set = function(_, v)
@@ -1401,7 +1728,11 @@ local function createStudioWindow(opts)
 
             row.MouseEnter:Connect(function() tw(row, { BackgroundColor3 = THEME.Control }, 0.12) end)
             row.MouseLeave:Connect(function() tw(row, { BackgroundColor3 = THEME.Card }, 0.12) end)
+            row.MouseButton1Down:Connect(function() row.BackgroundColor3 = THEME.Hover end)
+            row.MouseButton1Up:Connect(function() tw(row, { BackgroundColor3 = THEME.Card }, 0.12) end)
             row.MouseButton1Click:Connect(function() apply(not val, false) end)
+
+            table.insert(uiState.toggleRows, { row = row, hasDesc = hasDesc })
 
             if flag and savedCfg[flag] ~= nil and tOpts.callback then
                 task.defer(pcall, tOpts.callback, val)
@@ -1412,7 +1743,7 @@ local function createStudioWindow(opts)
         function api:CreateButton(bOpts)
             local btn = Instance.new("TextButton")
             btn.LayoutOrder = nextOrder()
-            btn.Size = isRow and UDim2.new(0, 168, 0, 34) or UDim2.new(1, 0, 0, 34)
+            btn.Size = UDim2.new(1, 0, 0, uiState.mode == "mobile" and 40 or 34)
             btn.BackgroundColor3 = THEME.Control
             btn.Text = tostring(bOpts.name or "Action")
             btn.TextColor3 = THEME.Text
@@ -1422,7 +1753,7 @@ local function createStudioWindow(opts)
             btn.AutoButtonColor = false
             btn.BorderSizePixel = 0
             btn.Parent = container
-            Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+            Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 7)
             local st = Instance.new("UIStroke", btn)
             st.Color = THEME.Border
             st.Thickness = 1
@@ -1435,9 +1766,22 @@ local function createStudioWindow(opts)
                 tw(btn, { BackgroundColor3 = THEME.Control }, 0.12)
                 tw(st, { Color = THEME.Border }, 0.12)
             end)
+            btn.MouseButton1Down:Connect(function()
+                btn.BackgroundColor3 = THEME.Accent
+                st.Color = THEME.AccentHi
+            end)
+            btn.MouseButton1Up:Connect(function()
+                tw(btn, { BackgroundColor3 = THEME.Control }, 0.14)
+                tw(st, { Color = THEME.Border }, 0.14)
+            end)
             btn.MouseButton1Click:Connect(function()
                 if bOpts.callback then task.spawn(pcall, bOpts.callback) end
             end)
+            table.insert(uiState.buttons, { btn = btn, inGroup = (groupRec ~= nil) })
+            if groupRec then
+                table.insert(groupRec.items, { frame = btn, isStat = false })
+                reflowGroup(groupRec)
+            end
             return btn
         end
 
@@ -1796,11 +2140,12 @@ local function createStudioWindow(opts)
 
     function winObj:CreateTab(tOpts)
         local idx = #tabs + 1
+        local rawName = tostring(tOpts.name or ("Tab " .. idx))
         local btn = Instance.new("TextButton")
         btn.LayoutOrder = idx
         btn.Size = UDim2.new(1, 0, 0, 34)
         btn.BackgroundColor3 = THEME.Sidebar
-        btn.Text = "   " .. tostring(tOpts.name or ("Tab " .. idx))
+        btn.Text = "   " .. rawName
         btn.TextXAlignment = Enum.TextXAlignment.Left
         btn.Font = Enum.Font.GothamMedium
         btn.TextSize = 12
@@ -1808,7 +2153,8 @@ local function createStudioWindow(opts)
         btn.AutoButtonColor = false
         btn.BorderSizePixel = 0
         btn.Parent = navScroll
-        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
+        Instance.new("UICorner", btn).CornerRadius = UDim.new(1, 0)
+        local pillPad = Instance.new("UIPadding", btn)
 
         local ind = Instance.new("Frame")
         ind.Position = UDim2.new(0, 0, 0.2, 0)
@@ -1820,7 +2166,7 @@ local function createStudioWindow(opts)
         Instance.new("UICorner", ind).CornerRadius = UDim.new(1, 0)
 
         local page = Instance.new("ScrollingFrame")
-        page.Name = "Page_" .. tostring(tOpts.name or idx)
+        page.Name = "Page_" .. rawName
         page.Size = UDim2.fromScale(1, 1)
         page.BackgroundTransparency = 1
         page.BorderSizePixel = 0
@@ -1839,27 +2185,32 @@ local function createStudioWindow(opts)
         pl.Padding = UDim.new(0, 8)
         pl.SortOrder = Enum.SortOrder.LayoutOrder
 
-        local rec = { btn = btn, indicator = ind, page = page }
+        local rec = { btn = btn, indicator = ind, page = page, rawName = rawName, pillPad = pillPad }
         table.insert(tabs, rec)
+        table.insert(uiState.pages, { page = page, pad = pp, list = pl })
 
         btn.MouseEnter:Connect(function()
             if activeTab ~= rec then tw(btn, { BackgroundColor3 = THEME.Control }, 0.12) end
         end)
         btn.MouseLeave:Connect(function()
-            if activeTab ~= rec then tw(btn, { BackgroundColor3 = THEME.Sidebar }, 0.12) end
+            if activeTab ~= rec then
+                tw(btn, { BackgroundColor3 = (uiState.mode == "mobile") and THEME.Control or THEME.Sidebar }, 0.12)
+            end
         end)
         btn.MouseButton1Click:Connect(function() selectTab(rec) end)
 
         if idx == 1 then selectTab(rec) end
-        return attachBuilderMethods(page, false)
+        applyResponsiveLayout(false)
+        return attachBuilderMethods(page, false, nil)
     end
 
+    applyResponsiveLayout(true)
     return winObj
 end
 
 local window = createStudioWindow({
     name = "Warnetopia Hub",
-    subtitle = "v5.5 | Smart ROI, Rare Auto-Equip, Tween & Desync",
+    subtitle = "v6.0 | Responsive Mobile/PC, Aesthetic Layout & Rare Auto-Equip",
     configuration = {
         folderName = "WarnetopiaHub",
         fileName = "config_v5",
@@ -1882,38 +2233,83 @@ local function getRayfieldFrame()
 end
 
 local function clampWindow(forceCenter)
-    pcall(function()
-        local f = window and window._main
-        local cam = workspace.CurrentCamera
-        if not f or not cam then return end
-        local vp = cam.ViewportSize
-        if vp.X <= 0 or vp.Y <= 0 then return end
-        if forceCenter then
-            f.Position = UDim2.fromScale(0.5, 0.5)
-            return
-        end
-        local sz = f.AbsoluteSize
-        local anc = f.AnchorPoint
-        local minX = sz.X * anc.X + 12
-        local maxX = math.max(minX, vp.X - sz.X * (1 - anc.X) - 12)
-        local minY = sz.Y * anc.Y + 12
-        local maxY = math.max(minY, vp.Y - sz.Y * (1 - anc.Y) - 12)
-        local top = f.AbsolutePosition.Y
-        local left = f.AbsolutePosition.X
-        if top < 8 or top + sz.Y > vp.Y - 8 or left < 8 or left + sz.X > vp.X - 8 then
-            local cx = math.clamp(left + sz.X * anc.X, minX, maxX)
-            local cy = math.clamp(top + sz.Y * anc.Y, minY, maxY)
-            f.Position = UDim2.fromOffset(math.round(cx), math.round(cy))
-        end
-    end)
+    if window and window.RefreshLayout then
+        pcall(function() window:RefreshLayout(forceCenter == true) end)
+    end
 end
 
 -- =========================================================
--- FLOATING OPS MINI-HUD (Deep Slate #0D1117 + Deep Teal #0F766E)
+-- FLOATING OPS MINI-HUD (Smoked Charcoal #1B1D22 + Warm Amber #B8864E)
+-- Responsive: Desktop 620px / Tablet ~490px / Mobile ~320-410px
 -- =========================================================
 local lastSmartSummary = "Idle"
-local opsBarGui, opsKaitunBtn, opsDot, opsCashLbl, opsRepLbl, opsGoalLbl, opsQueueLbl, opsHubBtn
+local opsBarGui, opsBarFrame, opsBarLayout, opsKaitunBtn, opsDot, opsCashLbl, opsRepLbl, opsGoalLbl, opsQueueLbl, opsHubBtn
 local kaitunToggleRef = nil
+
+local function applyOpsBarLayout()
+    if not opsBarFrame then return end
+    pcall(function()
+        local cam = workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        if vp.X <= 0 or vp.Y <= 0 then vp = Vector2.new(1280, 720) end
+
+        local forced = S_FLAGS.uiLayoutMode or "Auto (Responsive)"
+        local isMob = (forced == "Mobile Compact") or (forced == "Auto (Responsive)" and (vp.X < 680 or vp.Y < 470))
+        local isTab = (not isMob) and ((forced == "Tablet") or (forced == "Auto (Responsive)" and vp.X < 940))
+
+        if isMob then
+            local bw = math.floor(math.clamp(vp.X - 16, 260, 410))
+            opsBarFrame.Size = UDim2.fromOffset(bw, 34)
+            opsBarFrame.Position = UDim2.new(0.5, 0, 0, 6)
+            if opsBarLayout then opsBarLayout.Padding = UDim.new(0, 6) end
+            opsKaitunBtn.Size = UDim2.fromOffset(88, 24)
+            opsKaitunBtn.TextSize = 10
+            opsCashLbl.Size = UDim2.fromOffset(math.max(72, bw - 220), 24)
+            opsCashLbl.TextSize = 11
+            opsRepLbl.Visible = (bw >= 320)
+            opsRepLbl.Size = UDim2.fromOffset(44, 24)
+            opsRepLbl.TextSize = 11
+            opsQueueLbl.Visible = false
+            opsGoalLbl.Visible = false
+            opsHubBtn.Size = UDim2.fromOffset(54, 24)
+            opsHubBtn.TextSize = 10
+        elseif isTab then
+            local bw = math.floor(math.clamp(vp.X - 24, 460, 520))
+            opsBarFrame.Size = UDim2.fromOffset(bw, 36)
+            opsBarFrame.Position = UDim2.new(0.5, 0, 0, 10)
+            if opsBarLayout then opsBarLayout.Padding = UDim.new(0, 8) end
+            opsKaitunBtn.Size = UDim2.fromOffset(98, 26)
+            opsKaitunBtn.TextSize = 11
+            opsCashLbl.Size = UDim2.fromOffset(96, 26)
+            opsCashLbl.TextSize = 12
+            opsRepLbl.Visible = true
+            opsRepLbl.Size = UDim2.fromOffset(50, 26)
+            opsRepLbl.TextSize = 11
+            opsQueueLbl.Visible = false
+            opsGoalLbl.Visible = true
+            opsGoalLbl.Size = UDim2.fromOffset(math.max(90, bw - 348), 26)
+            opsHubBtn.Size = UDim2.fromOffset(60, 26)
+            opsHubBtn.TextSize = 11
+        else
+            opsBarFrame.Size = UDim2.fromOffset(math.min(620, math.floor(vp.X - 24)), 38)
+            opsBarFrame.Position = UDim2.new(0.5, 0, 0, 12)
+            if opsBarLayout then opsBarLayout.Padding = UDim.new(0, 10) end
+            opsKaitunBtn.Size = UDim2.fromOffset(106, 26)
+            opsKaitunBtn.TextSize = 11
+            opsCashLbl.Size = UDim2.fromOffset(108, 26)
+            opsCashLbl.TextSize = 12
+            opsRepLbl.Visible = true
+            opsRepLbl.Size = UDim2.fromOffset(56, 26)
+            opsRepLbl.TextSize = 12
+            opsQueueLbl.Visible = true
+            opsQueueLbl.Size = UDim2.fromOffset(58, 26)
+            opsGoalLbl.Visible = true
+            opsGoalLbl.Size = UDim2.fromOffset(176, 26)
+            opsHubBtn.Size = UDim2.fromOffset(64, 26)
+            opsHubBtn.TextSize = 11
+        end
+    end)
+end
 
 local function buildOpsBar()
     if setthreadidentity then pcall(setthreadidentity, 8) end
@@ -1933,22 +2329,26 @@ local function buildOpsBar()
         bar.AnchorPoint = Vector2.new(0.5, 0)
         bar.Position = UDim2.new(0.5, 0, 0, 12)
         bar.Size = UDim2.fromOffset(620, 38)
-        bar.BackgroundColor3 = Color3.fromRGB(13, 17, 23) -- #0D1117
+        bar.BackgroundColor3 = THEME.Header
+        bar.BackgroundTransparency = 0.06
         bar.BorderSizePixel = 0
+        bar.ClipsDescendants = true
         bar.Active = true
         bar.Parent = opsBarGui
+        opsBarFrame = bar
 
         local corner = Instance.new("UICorner")
-        corner.CornerRadius = UDim.new(0, 8)
+        corner.CornerRadius = UDim.new(1, 0)
         corner.Parent = bar
 
         local stroke = Instance.new("UIStroke")
-        stroke.Color = Color3.fromRGB(30, 41, 59) -- #1E293B
+        stroke.Color = THEME.Border
+        stroke.Transparency = 0.35
         stroke.Thickness = 1
         stroke.Parent = bar
 
         local pad = Instance.new("UIPadding")
-        pad.PaddingLeft = UDim.new(0, 10)
+        pad.PaddingLeft = UDim.new(0, 8)
         pad.PaddingRight = UDim.new(0, 8)
         pad.Parent = bar
 
@@ -1958,28 +2358,30 @@ local function buildOpsBar()
         layout.Padding = UDim.new(0, 10)
         layout.SortOrder = Enum.SortOrder.LayoutOrder
         layout.Parent = bar
+        opsBarLayout = layout
 
         -- 1. Clickable Kaitun status button (real state indicator dot + text)
         opsKaitunBtn = Instance.new("TextButton")
         opsKaitunBtn.LayoutOrder = 1
         opsKaitunBtn.Size = UDim2.fromOffset(106, 26)
-        opsKaitunBtn.BackgroundColor3 = Color3.fromRGB(21, 27, 35) -- #151B23
+        opsKaitunBtn.BackgroundColor3 = THEME.Control
         opsKaitunBtn.Text = "   KAITUN OFF"
-        opsKaitunBtn.TextColor3 = Color3.fromRGB(241, 245, 249) -- #F1F5F9
+        opsKaitunBtn.TextColor3 = THEME.Text
         opsKaitunBtn.Font = Enum.Font.GothamBold
         opsKaitunBtn.TextSize = 11
         opsKaitunBtn.AutoButtonColor = true
         opsKaitunBtn.Parent = bar
-        Instance.new("UICorner", opsKaitunBtn).CornerRadius = UDim.new(0, 6)
+        Instance.new("UICorner", opsKaitunBtn).CornerRadius = UDim.new(1, 0)
         local kbStroke = Instance.new("UIStroke", opsKaitunBtn)
-        kbStroke.Color = Color3.fromRGB(51, 65, 85)
+        kbStroke.Color = THEME.Border
+        kbStroke.Transparency = 0.3
         kbStroke.Thickness = 1
 
         opsDot = Instance.new("Frame")
         opsDot.AnchorPoint = Vector2.new(0, 0.5)
         opsDot.Position = UDim2.new(0, 8, 0.5, 0)
         opsDot.Size = UDim2.fromOffset(7, 7)
-        opsDot.BackgroundColor3 = Color3.fromRGB(100, 116, 139) -- Slate when OFF
+        opsDot.BackgroundColor3 = THEME.Muted
         opsDot.BorderSizePixel = 0
         opsDot.Parent = opsKaitunBtn
         Instance.new("UICorner", opsDot).CornerRadius = UDim.new(1, 0)
@@ -2007,23 +2409,23 @@ local function buildOpsBar()
             return lbl
         end
 
-        opsCashLbl = makeMetric(2, 108, Color3.fromRGB(241, 245, 249))
-        opsRepLbl = makeMetric(3, 56, Color3.fromRGB(245, 158, 11)) -- Amber #F59E0B
-        opsQueueLbl = makeMetric(4, 58, Color3.fromRGB(148, 163, 184)) -- #94A3B8
-        opsGoalLbl = makeMetric(5, 176, Color3.fromRGB(148, 163, 184))
+        opsCashLbl = makeMetric(2, 108, THEME.Text)
+        opsRepLbl = makeMetric(3, 56, THEME.AccentHi)
+        opsQueueLbl = makeMetric(4, 58, THEME.Muted)
+        opsGoalLbl = makeMetric(5, 176, THEME.Muted)
 
-        -- Toggle main Hub visibility button (Deep Teal #0F766E)
+        -- Toggle main Hub visibility button (Warm Amber accent)
         opsHubBtn = Instance.new("TextButton")
         opsHubBtn.LayoutOrder = 6
         opsHubBtn.Size = UDim2.fromOffset(64, 26)
-        opsHubBtn.BackgroundColor3 = Color3.fromRGB(15, 118, 110) -- #0F766E
+        opsHubBtn.BackgroundColor3 = THEME.Accent
         opsHubBtn.Text = "Hub"
         opsHubBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
         opsHubBtn.Font = Enum.Font.GothamBold
         opsHubBtn.TextSize = 11
         opsHubBtn.AutoButtonColor = true
         opsHubBtn.Parent = bar
-        Instance.new("UICorner", opsHubBtn).CornerRadius = UDim.new(0, 6)
+        Instance.new("UICorner", opsHubBtn).CornerRadius = UDim.new(1, 0)
 
         opsHubBtn.MouseButton1Click:Connect(function()
             local f = getRayfieldFrame()
@@ -2032,6 +2434,11 @@ local function buildOpsBar()
                 if f.Visible then clampWindow(false) end
             end
         end)
+
+        applyOpsBarLayout()
+        if workspace.CurrentCamera then
+            trackConn(workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"), applyOpsBarLayout)
+        end
 
         -- Smooth drag support on the Ops Bar
         local dragging, dragStart, startPos
@@ -2071,8 +2478,8 @@ local function updateOpsBar(snap)
         if not S_FLAGS.showOpsBar then return end
         local kOn = S_FLAGS.kaitunMode
         opsKaitunBtn.Text = kOn and "   KAITUN ON" or "   KAITUN OFF"
-        opsDot.BackgroundColor3 = kOn and Color3.fromRGB(16, 185, 129) or Color3.fromRGB(100, 116, 139)
-        opsKaitunBtn.BackgroundColor3 = kOn and Color3.fromRGB(15, 68, 63) or Color3.fromRGB(21, 27, 35)
+        opsDot.BackgroundColor3 = kOn and THEME.Emerald or THEME.Muted
+        opsKaitunBtn.BackgroundColor3 = kOn and Color3.fromRGB(26, 46, 38) or THEME.Control
         if snap then
             opsCashLbl.Text = fmtMoney(snap.money or 0)
             opsRepLbl.Text = string.format("%.1f/5", snap.rep or 0)
@@ -2321,6 +2728,116 @@ tabSmart:CreateButton({
     end,
 })
 
+local tidyBusy = false
+local function runAestheticTidy()
+    if tidyBusy then
+        notify("Auto-Layout", "Sedang merapikan meja, tunggu sebentar...")
+        return
+    end
+    tidyBusy = true
+    task.spawn(function()
+        local moved, skippedBusy = 0, 0
+        local okRun, errRun = pcall(function()
+            local view = buildPlaceView()
+            if not view then return end
+            local desks = {}
+            for uid, rec in pairs(view.objects) do
+                local def = Catalog.BY_ID[rec.id]
+                if def and def.kind == "desk" and not rec.p then
+                    if view.busy[uid] then
+                        skippedBusy += 1
+                    else
+                        table.insert(desks, { uid = uid, rec = rec })
+                    end
+                end
+            end
+            table.sort(desks, function(a, b)
+                return (a.rec.z or 0) > (b.rec.z or 0)
+            end)
+            for _, entry in ipairs(desks) do
+                if not isAlive() then break end
+                local curView = buildPlaceView()
+                if not curView then break end
+                local rec = curView.objects[entry.uid]
+                if rec and not curView.busy[entry.uid] then
+                    -- Temporarily exclude this desk & its mounted children from collision check
+                    local simObjects = {}
+                    for oUid, oRec in pairs(curView.objects) do
+                        if oUid ~= entry.uid and oRec.p ~= entry.uid then
+                            simObjects[oUid] = oRec
+                        end
+                    end
+                    local simView = {
+                        owned = curView.owned,
+                        colliders = curView.colliders,
+                        objects = simObjects,
+                        busy = curView.busy,
+                        surfaces = curView.surfaces,
+                        lotCf = curView.lotCf,
+                        model = curView.model,
+                        top = curView.top,
+                    }
+                    local bestPose = findPoseForItem(rec.id, simView, true)
+                    if bestPose then
+                        local dx = (bestPose.x or 0) - (rec.x or 0)
+                        local dz = (bestPose.z or 0) - (rec.z or 0)
+                        local dr = math.abs((bestPose.r or 0) - (rec.r or 0))
+                        if (dx * dx + dz * dz) > 0.16 or dr > 0.2 then
+                            sendAction("move", { uid = entry.uid, pose = bestPose })
+                            moved += 1
+                            task.wait(0.38)
+                        end
+                    end
+                end
+            end
+        end)
+        tidyBusy = false
+        if not okRun then
+            notify("Auto-Layout Error", tostring(errRun))
+        else
+            local msg = string.format("Merapikan %d meja ke baris estetik (%d dilewati karena ada pelanggan).", moved, skippedBusy)
+            logSmart(msg)
+            notify("Auto-Layout Estetik", msg)
+        end
+    end)
+end
+
+local tidyRow = tabSmart:CreateGroup({ direction = "Horizontal" })
+tidyRow:CreateButton({
+    name = "Rapikan Meja Estetik",
+    callback = runAestheticTidy,
+})
+tidyRow:CreateButton({
+    name = "Pasang Item Rare di Tas",
+    callback = function()
+        task.spawn(function()
+            local prev = S_FLAGS.smartPlaceInv
+            S_FLAGS.smartPlaceInv = true
+            local ran = false
+            for _ = 1, 6 do
+                if not isAlive() then break end
+                local snap = getSnap()
+                local view = buildPlaceView()
+                if not snap or not view then break end
+                local foundRare = false
+                for id, q in pairs(snap.inventory or {}) do
+                    if q > 0 and isRareItem(Catalog.BY_ID[id]) then foundRare = true break end
+                end
+                if not foundRare then break end
+                if runSmartStep then
+                    runSmartStep(true)
+                    ran = true
+                    task.wait(0.95)
+                else
+                    break
+                end
+            end
+            S_FLAGS.smartPlaceInv = prev
+            notify("Rare Auto-Equip", ran and "Selesai memasang item rare dari tas." or "Tidak ada item rare yang lebih bagus/setara di tas.")
+        end)
+    end,
+})
+
 tabSmart:CreateSection({ name = "Upgrade & Replacement Toggles" })
 
 tabSmart:CreateToggle({ name = "Auto Place & Swap Better Inventory", flag = "SmartPlaceInv", value = true, callback = function(v) S_FLAGS.smartPlaceInv = v end })
@@ -2457,7 +2974,11 @@ local function runSmartStepInner(snap, view)
                             elseif invItem.kind == "unit_console" or invItem.tvOnly then
                                 compatible = (deskMode ~= "pc")
                             end
-                            if compatible and curItem and itemScore(invItem) > itemScore(curItem) then
+                            local isBetter = curItem and (
+                                itemScore(invItem) > itemScore(curItem)
+                                or (isRareItem(invItem) and not isRareItem(curItem) and effectiveTier(invItem) >= effectiveTier(curItem))
+                            )
+                            if compatible and isBetter then
                                 if not bestSwap or itemScore(curItem) < itemScore(bestSwap.curItem) then
                                     bestSwap = { rec = rec, curItem = curItem }
                                 end
@@ -2488,6 +3009,47 @@ local function runSmartStepInner(snap, view)
                             end)
                         end)
                     end
+                end
+            end
+        end
+
+        -- 1b-desk. Auto-equip rare/better desk from bag onto weaker idle desk if no free space or upgrading
+        for _, entry in ipairs(sortedInv) do
+            local itemId, invItem = entry.id, entry.item
+            if invItem.kind == "desk" and isRareItem(invItem) then
+                local bestDeskSwap = nil
+                for uid, rec in pairs(view.objects) do
+                    if not rec.p and not view.busy[uid] then
+                        local curDef = Catalog.BY_ID[rec.id]
+                        if curDef and curDef.kind == "desk" and not isRareItem(curDef) and itemScore(invItem) > itemScore(curDef) then
+                            if not bestDeskSwap or itemScore(curDef) < itemScore(bestDeskSwap.curDef) then
+                                bestDeskSwap = { uid = uid, rec = rec, curDef = curDef }
+                            end
+                        end
+                    end
+                end
+                if bestDeskSwap then
+                    local oldUid, oldRec, curDef = bestDeskSwap.uid, bestDeskSwap.rec, bestDeskSwap.curDef
+                    local targetPose = { x = oldRec.x, z = oldRec.z, r = oldRec.r or 0, f = (oldRec.f and oldRec.f > 1) and oldRec.f or nil }
+                    local children = {}
+                    for cUid, cRec in pairs(view.objects) do
+                        if cRec.p == oldUid then table.insert(children, cUid) end
+                    end
+                    return act("Upgrade Meja Rare: " .. curDef.name .. " -> " .. invItem.name, function()
+                        lastSmartAction = os.clock() + 1.2
+                        for _, cUid in ipairs(children) do
+                            sendAction("store", { uid = cUid })
+                        end
+                        task.delay(0.35, function()
+                            if not isAlive() then return end
+                            sendAction("store", { uid = oldUid })
+                            task.delay(0.4, function()
+                                if not isAlive() then return end
+                                markPlaceAttempt(itemId, targetPose)
+                                sendAction("place", { item = itemId, pose = targetPose })
+                            end)
+                        end)
+                    end)
                 end
             end
         end
@@ -4028,6 +4590,18 @@ tabPerf:CreateToggle({
     end,
 })
 
+tabPerf:CreateDropdown({
+    name = "Tampilan UI (Mobile / PC)",
+    options = { "Auto (Responsive)", "Mobile Compact", "Tablet", "Desktop" },
+    value = "Auto (Responsive)",
+    flag = "UiLayoutMode",
+    callback = function(v)
+        S_FLAGS.uiLayoutMode = v
+        clampWindow(true)
+        applyOpsBarLayout()
+    end,
+})
+
 tabPerf:CreateToggle({
     name = "Disable 3D Rendering (Ultra AFK)",
     description = "Pauses 3D world rendering to slash CPU/GPU usage during Kaitun AFK. UI stays visible.",
@@ -4465,8 +5039,8 @@ end)
 local tabInfo = window:CreateTab({ name = "Info" })
 
 tabInfo:CreateText({
-    name = "Warnetopia Hub v5.5",
-    text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI + Ops Mini-HUD\nShortcut: RightShift untuk buka/tutup Hub\nRepository: github.com/luckyckz/warnetopia-hub",
+    name = "Warnetopia Hub v6.0",
+    text = "Dibuat oleh: Aripaja\nUI Framework: Warnetopia Studio UI (Smoked Charcoal Responsive)\nShortcut: RightShift (PC) atau tombol Hub di bar atas (Mobile/PC)\nFitur v6.0: UI Responsive HP/Tablet/PC, Quick Search, Layout Meja Estetik + Rapikan Otomatis, Auto-Equip Item Rare (Part & Meja).",
 })
 
 tabInfo:CreateText({
