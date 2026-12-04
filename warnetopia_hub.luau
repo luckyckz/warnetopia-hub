@@ -4641,7 +4641,54 @@ buyRow:CreateButton({
     end,
 })
 
-tabTown:CreateSection({ name = "Town Stores & Navigation" })
+tabTown:CreateSection({ name = "Town Stores (Remote — Tanpa Jalan)" })
+
+local function openStoreRemote(storeId)
+    local w = findWindowsRef()
+    if not w or not w.openStore then
+        notify("Remote Store", "Controller UI game belum siap.")
+        return
+    end
+    local origWatch = w.watchDistance
+    w.watchDistance = function() end
+    local ok, err = pcall(function()
+        w:openStore(storeId)
+    end)
+    w.watchDistance = origWatch
+    if not ok then
+        notify("Remote Store Error", tostring(err))
+    end
+end
+
+local REMOTE_STORES = {
+    ["Toko Komputer Jaya"] = "computer",
+    ["Mebel Jati"] = "furniture",
+    ["Minimart 24"] = "minimart",
+    ["Toko Alat Kafe"] = "kitchen",
+    ["Galeri Dekorasi"] = "decor",
+    ["Rumah Idaman"] = "home",
+}
+local selectedRemoteStore = "Toko Komputer Jaya"
+tabTown:CreateDropdown({
+    name = "Pilih Toko Kota (Remote -10%)",
+    options = { "Toko Komputer Jaya", "Mebel Jati", "Minimart 24", "Toko Alat Kafe", "Galeri Dekorasi", "Rumah Idaman" },
+    value = "Toko Komputer Jaya",
+    forgetState = true,
+    callback = function(v) selectedRemoteStore = v end,
+})
+
+local remoteStoreRow = tabTown:CreateGroup({ direction = "Horizontal" })
+remoteStoreRow:CreateButton({
+    name = "Buka Toko Komputer Jaya",
+    callback = function() openStoreRemote("computer") end,
+})
+remoteStoreRow:CreateButton({
+    name = "Buka Toko Terpilih (Remote)",
+    callback = function()
+        local id = REMOTE_STORES[selectedRemoteStore] or "computer"
+        openStoreRemote(id)
+    end,
+})
 
 tabTown:CreateToggle({
     name = "Auto Buy Town Store Rare Items (-10%)",
@@ -6058,12 +6105,9 @@ task.spawn(function()
                             if item and qty > 0 and (item.rarity == "langka" or item.rarity == "sangat_langka") and (snap.level or 1) >= (item.level or 1) then
                                 local discPrice = math.floor(item.price * 0.9)
                                 if (snap.money or 0) - effectiveReserve(snap) >= discPrice then
-                                    local stPos = getTownStorePos(storeId)
-                                    if stPos and safeWalkTo(stPos, 7, 30) then
-                                        sendAction("storeBuy", { store = storeId, item = itemId })
-                                        notify("Town Rare Buy", "Bought " .. item.name .. " from " .. storeId)
-                                        task.wait(0.4)
-                                    end
+                                    sendAction("storeBuy", { store = storeId, item = itemId })
+                                    notify("Town Rare Buy (Remote)", "Bought " .. item.name .. " from " .. storeId)
+                                    task.wait(0.4)
                                 end
                             end
                         end
