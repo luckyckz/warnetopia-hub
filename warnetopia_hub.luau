@@ -568,43 +568,101 @@ local function findPoseForItem(itemId, view, aestheticOnly)
         return ok and candPose or nil
     end
 
-    -- PASS 1: Aesthetic Cybercafe Layout (uniform wall rows + wide aisles + symmetric back-to-back islands)
+    -- Helper: check if an edge of zone z is a REAL outer wall (not an open seam to another owned zone)
+    local function isZoneOwnedAt(px, pz, f)
+        local zAt = PlaceLogic.zoneAt(px, pz, f)
+        return zAt ~= nil and view.owned[zAt] == true
+    end
+
+    -- PASS 1: Aesthetic Cybercafe Layout (outer-wall aware — never treats open room seams as walls!)
+    local preset = S_FLAGS.layoutPreset or "Cybercafe Baris Lurus"
     for _, zId in ipairs((snap and snap.zones) or { "A" }) do
         local z = Content.ZONE_BY_ID[zId]
         if z and not z.outdoor then
             local f = z.floor or 1
+            local midX = (z.x0 + z.x1) * 0.5
+            local midZ = (z.z0 + z.z1) * 0.5
+            local backIsWall = not isZoneOwnedAt(midX, z.z1 + 0.5, f)
+            local rightIsWall = not isZoneOwnedAt(z.x1 + 0.5, midZ, f)
+            local leftIsWall = not isZoneOwnedAt(z.x0 - 0.5, midZ, f)
+            local frontIsWall = not isZoneOwnedAt(midX, z.z0 - 0.5, f)
+
             if item.kind == "desk" then
-                -- 1a. Back wall row (uniform facing wall, neat 1.85 spacing)
-                for x = z.x1 - 1.05, z.x0 + 1.05, -1.85 do
-                    local p = tryCandidate(x, z.z1 - 0.78, 0, f)
-                    if p then return p end
-                end
-                -- 1b. Right wall column (facing right wall, corner inset 2.15 to avoid back-row clash)
-                for zc = z.z1 - 2.15, z.z0 + 1.15, -1.85 do
-                    local p = tryCandidate(z.x1 - 0.78, zc, -math.pi / 2, f)
-                    if p then return p end
-                end
-                -- 1c. Left wall column (facing left wall, corner inset 2.15)
-                for zc = z.z1 - 2.15, z.z0 + 1.15, -1.85 do
-                    local p = tryCandidate(z.x0 + 0.78, zc, math.pi / 2, f)
-                    if p then return p end
-                end
-                -- 1d. Symmetric back-to-back island rows with generous 3.25 walkway aisles
-                for zc = z.z1 - 3.6, z.z0 + 1.8, -3.25 do
-                    for x = z.x1 - 2.2, z.x0 + 2.2, -1.85 do
-                        local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc - 1.15, math.pi, f)
+                -- 1a. Real Back Outer Wall (facing wall, uniform 1.75 spacing)
+                if backIsWall then
+                    for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
+                        local p = tryCandidate(x, z.z1 - 0.75, 0, f)
                         if p then return p end
                     end
                 end
-            else
-                -- Appliances & facilities hug corners/walls cleanly (never clutter center walkway)
-                for x = z.x0 + 0.75, z.x1 - 0.75, 1.35 do
-                    local p = tryCandidate(x, z.z0 + 0.65, math.pi, f) or tryCandidate(x, z.z1 - 0.65, 0, f)
-                    if p then return p end
+                -- 1b. Real Right Outer Wall
+                if rightIsWall then
+                    local zStart = backIsWall and (z.z1 - 2.25) or (z.z1 - 1.0)
+                    for zc = zStart, z.z0 + 1.1, -1.75 do
+                        local p = tryCandidate(z.x1 - 0.75, zc, -math.pi / 2, f)
+                        if p then return p end
+                    end
                 end
-                for zc = z.z0 + 0.85, z.z1 - 0.85, 1.35 do
-                    local p = tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f) or tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f)
-                    if p then return p end
+                -- 1c. Real Left Outer Wall
+                if leftIsWall then
+                    local zStart = backIsWall and (z.z1 - 2.25) or (z.z1 - 1.0)
+                    for zc = zStart, z.z0 + 1.1, -1.75 do
+                        local p = tryCandidate(z.x0 + 0.75, zc, math.pi / 2, f)
+                        if p then return p end
+                    end
+                end
+                -- 1d. Real Front Outer Wall (in side zones like C/E away from entrance)
+                if frontIsWall and preset == "Tepi Dinding Semua" then
+                    for x = z.x1 - 1.0, z.x0 + 1.0, -1.75 do
+                        local p = tryCandidate(x, z.z0 + 0.75, math.pi, f)
+                        if p then return p end
+                    end
+                end
+                -- 1e. Interior Rows (aligned to preset)
+                local xLeft = leftIsWall and (z.x0 + 2.25) or (z.x0 + 1.0)
+                local xRight = rightIsWall and (z.x1 - 2.25) or (z.x1 - 1.0)
+                local zTop = backIsWall and (z.z1 - 3.25) or (z.z1 - 1.25)
+                if preset == "Back-to-Back Island" then
+                    for zc = zTop, z.z0 + 1.75, -3.25 do
+                        for x = xRight, xLeft, -1.75 do
+                            local p = tryCandidate(x, zc, 0, f) or tryCandidate(x, zc - 1.0, math.pi, f)
+                            if p then return p end
+                        end
+                    end
+                else
+                    -- Cybercafe Baris Lurus: uniform facing rows with wide 2.75 walking aisles
+                    for zc = zTop, z.z0 + 1.25, -2.75 do
+                        for x = xRight, xLeft, -1.75 do
+                            local p = tryCandidate(x, zc, 0, f)
+                            if p then return p end
+                        end
+                    end
+                end
+            else
+                -- Appliances, Trash Bins & Floor Decor hug REAL outer walls/corners only (never float in room seams!)
+                if frontIsWall then
+                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.25 do
+                        local p = tryCandidate(x, z.z0 + 0.65, math.pi, f)
+                        if p then return p end
+                    end
+                end
+                if rightIsWall then
+                    for zc = z.z0 + 0.75, z.z1 - 0.75, 1.25 do
+                        local p = tryCandidate(z.x1 - 0.65, zc, -math.pi / 2, f)
+                        if p then return p end
+                    end
+                end
+                if leftIsWall then
+                    for zc = z.z0 + 0.75, z.z1 - 0.75, 1.25 do
+                        local p = tryCandidate(z.x0 + 0.65, zc, math.pi / 2, f)
+                        if p then return p end
+                    end
+                end
+                if backIsWall then
+                    for x = z.x0 + 0.75, z.x1 - 0.75, 1.25 do
+                        local p = tryCandidate(x, z.z1 - 0.65, 0, f)
+                        if p then return p end
+                    end
                 end
             end
         end
@@ -805,6 +863,7 @@ S_FLAGS = {
     -- Performance & Visuals
     showOpsBar = true,
     uiLayoutMode = "Auto (Responsive)",
+    layoutPreset = "Cybercafe Baris Lurus",
     noTexture = false,
     disable3DRender = false,
     hideCrowds = false,
@@ -2729,86 +2788,223 @@ tabSmart:CreateButton({
 })
 
 local tidyBusy = false
-local function runAestheticTidy()
+local tidyCancel = false
+
+local function runAestheticTidy(includeAllFloor)
     if tidyBusy then
-        notify("Auto-Layout", "Sedang merapikan meja, tunggu sebentar...")
+        tidyCancel = true
+        notify("Auto-Layout", "Menghentikan proses tata ulang...")
         return
     end
     tidyBusy = true
+    tidyCancel = false
     task.spawn(function()
-        local moved, skippedBusy = 0, 0
+        local moved, skippedBusy, failed = 0, 0, 0
         local okRun, errRun = pcall(function()
-            local view = buildPlaceView()
-            if not view then return end
-            local desks = {}
-            for uid, rec in pairs(view.objects) do
-                local def = Catalog.BY_ID[rec.id]
-                if def and def.kind == "desk" and not rec.p then
-                    if view.busy[uid] then
-                        skippedBusy += 1
-                    else
-                        table.insert(desks, { uid = uid, rec = rec })
+            local initView = buildPlaceView()
+            if not initView then return end
+
+            -- 1. Collect all movable floor objects (desks + optionally appliances/bins/decor)
+            local desks, others = {}, {}
+            for uid, rec in pairs(initView.objects) do
+                if not rec.p then
+                    local def = Catalog.BY_ID[rec.id]
+                    if def and def.place == "floor" then
+                        if def.kind == "desk" then
+                            if initView.busy[uid] then
+                                skippedBusy += 1
+                            else
+                                table.insert(desks, { uid = uid, id = rec.id, rec = rec, def = def })
+                            end
+                        elseif includeAllFloor then
+                            table.insert(others, { uid = uid, id = rec.id, rec = rec, def = def })
+                        end
                     end
                 end
             end
+
+            -- Group similar desks together (console desks together, gaming desks together, basic together)
             table.sort(desks, function(a, b)
-                return (a.rec.z or 0) > (b.rec.z or 0)
+                local sa = itemScore(a.def)
+                local sb = itemScore(b.def)
+                if sa ~= sb then return sa > sb end
+                return a.uid < b.uid
             end)
-            for _, entry in ipairs(desks) do
-                if not isAlive() then break end
-                local curView = buildPlaceView()
-                if not curView then break end
-                local rec = curView.objects[entry.uid]
-                if rec and not curView.busy[entry.uid] then
-                    -- Temporarily exclude this desk & its mounted children from collision check
-                    local simObjects = {}
-                    for oUid, oRec in pairs(curView.objects) do
-                        if oUid ~= entry.uid and oRec.p ~= entry.uid then
-                            simObjects[oUid] = oRec
+            table.sort(others, function(a, b)
+                local ka = (a.def.kind == "appliance" and 1) or (a.def.kind == "bin" and 2) or 3
+                local kb = (b.def.kind == "appliance" and 1) or (b.def.kind == "bin" and 2) or 3
+                if ka ~= kb then return ka < kb end
+                return a.uid < b.uid
+            end)
+
+            -- 2. Compute ideal target poses on a CLEAN virtual floorplan (only keeping fixed + busy items!)
+            local movableSet = {}
+            for _, d in ipairs(desks) do movableSet[d.uid] = true end
+            for _, o in ipairs(others) do movableSet[o.uid] = true end
+
+            local virtObjects = {}
+            for uid, rec in pairs(initView.objects) do
+                local rootUid = rec.p or uid
+                if not movableSet[rootUid] then
+                    virtObjects[uid] = rec
+                end
+            end
+            local virtView = {
+                owned = initView.owned,
+                colliders = initView.colliders,
+                objects = virtObjects,
+                busy = initView.busy,
+                surfaces = initView.surfaces,
+                lotCf = initView.lotCf,
+                model = initView.model,
+                top = initView.top,
+            }
+
+            local plan = {}
+            local sampleChair = Catalog.BY_ID.chair_plastic
+            local function reserveInVirtual(entry)
+                local pose = findPoseForItem(entry.id, virtView, true) or findPoseForItem(entry.id, virtView, false)
+                if pose then
+                    virtObjects[entry.uid] = {
+                        uid = entry.uid,
+                        id = entry.id,
+                        x = pose.x,
+                        z = pose.z,
+                        r = pose.r or 0,
+                        f = pose.f or 1,
+                    }
+                    if entry.def.kind == "desk" and sampleChair then
+                        local sRes = PlaceLogic.socket(sampleChair, virtObjects[entry.uid], virtView)
+                        if sRes and sRes.ok and sRes.pose then
+                            virtObjects[entry.uid .. "_seat"] = {
+                                uid = entry.uid .. "_seat",
+                                id = sampleChair.id,
+                                p = entry.uid,
+                                s = "seat",
+                                x = sRes.pose.x,
+                                z = sRes.pose.z,
+                                r = sRes.pose.r or 0,
+                                f = pose.f or 1,
+                            }
                         end
                     end
-                    local simView = {
-                        owned = curView.owned,
-                        colliders = curView.colliders,
-                        objects = simObjects,
-                        busy = curView.busy,
-                        surfaces = curView.surfaces,
-                        lotCf = curView.lotCf,
-                        model = curView.model,
-                        top = curView.top,
-                    }
-                    local bestPose = findPoseForItem(rec.id, simView, true)
-                    if bestPose then
-                        local dx = (bestPose.x or 0) - (rec.x or 0)
-                        local dz = (bestPose.z or 0) - (rec.z or 0)
-                        local dr = math.abs((bestPose.r or 0) - (rec.r or 0))
-                        if (dx * dx + dz * dz) > 0.16 or dr > 0.2 then
-                            sendAction("move", { uid = entry.uid, pose = bestPose })
-                            moved += 1
-                            task.wait(0.38)
+                    table.insert(plan, { uid = entry.uid, id = entry.id, pose = pose, kind = entry.def.kind })
+                end
+            end
+
+            for _, d in ipairs(desks) do reserveInVirtual(d) end
+            for _, o in ipairs(others) do reserveInVirtual(o) end
+
+            notify("Tata Ulang Warnet", string.format("Menata %d objek ke preset '%s'...", #plan, tostring(S_FLAGS.layoutPreset)))
+
+            -- Helper: check if pose is currently valid on live floor (excluding self & self's children)
+            local function canMoveNow(curView, uid, id, pose)
+                local simObjects = {}
+                for oUid, oRec in pairs(curView.objects) do
+                    if oUid ~= uid and oRec.p ~= uid then
+                        simObjects[oUid] = oRec
+                    end
+                end
+                local simView = {
+                    owned = curView.owned,
+                    colliders = curView.colliders,
+                    objects = simObjects,
+                    busy = curView.busy,
+                    surfaces = curView.surfaces,
+                    lotCf = curView.lotCf,
+                    model = curView.model,
+                    top = curView.top,
+                }
+                local ok = PlaceLogic.validate(id, { x = pose.x, z = pose.z, r = pose.r or 0, f = pose.f or 1 }, simView)
+                if ok and Catalog.BY_ID[id] and Catalog.BY_ID[id].kind == "desk" and sampleChair then
+                    local fakeDesk = { id = id, x = pose.x, z = pose.z, r = pose.r or 0, f = pose.f or 1, uid = "__mv__" }
+                    local sOk = PlaceLogic.socket(sampleChair, fakeDesk, simView)
+                    if not (sOk and sOk.ok) then ok = false end
+                end
+                return ok, simView
+            end
+
+            -- 3. Multi-pass execution: move unblocked items first; stage blocked swaps cleanly!
+            local pending = {}
+            for _, item in ipairs(plan) do table.insert(pending, item) end
+
+            for pass = 1, 5 do
+                if tidyCancel or not isAlive() or #pending == 0 then break end
+                local nextPending = {}
+                local progressed = false
+                for _, item in ipairs(pending) do
+                    if tidyCancel or not isAlive() then break end
+                    local curView = buildPlaceView()
+                    if not curView then break end
+                    local rec = curView.objects[item.uid]
+                    if rec and not curView.busy[item.uid] then
+                        local dx = (item.pose.x or 0) - (rec.x or 0)
+                        local dz = (item.pose.z or 0) - (rec.z or 0)
+                        local dr = math.abs((item.pose.r or 0) - (rec.r or 0))
+                        if (dx * dx + dz * dz) <= 0.08 and dr <= 0.15 and (item.pose.f or 1) == (rec.f or 1) then
+                            -- Already in exact aesthetic slot!
+                            progressed = true
+                        else
+                            local okNow, simView = canMoveNow(curView, item.uid, item.id, item.pose)
+                            if okNow then
+                                sendAction("move", { uid = item.uid, pose = item.pose })
+                                moved += 1
+                                progressed = true
+                                task.wait(0.32)
+                            else
+                                -- If later pass and still deadlocked (two objects swapping spots), park temporarily in any open spot
+                                if pass >= 2 then
+                                    local tempPose = findPoseForItem(item.id, simView, false)
+                                    if tempPose then
+                                        sendAction("move", { uid = item.uid, pose = tempPose })
+                                        progressed = true
+                                        task.wait(0.32)
+                                    end
+                                end
+                                table.insert(nextPending, item)
+                            end
                         end
                     end
                 end
+                pending = nextPending
+                if not progressed and pass >= 3 then break end
             end
+            failed = #pending
         end)
         tidyBusy = false
         if not okRun then
-            notify("Auto-Layout Error", tostring(errRun))
+            notify("Tata Ulang Error", tostring(errRun))
+        elseif tidyCancel then
+            notify("Tata Ulang", string.format("Dihentikan. %d objek sudah dipindahkan.", moved))
         else
-            local msg = string.format("Merapikan %d meja ke baris estetik (%d dilewati karena ada pelanggan).", moved, skippedBusy)
+            local msg = string.format("Selesai! %d objek ditata rapi (%d dilewati sibuk, %d terhalang).", moved, skippedBusy, failed)
             logSmart(msg)
-            notify("Auto-Layout Estetik", msg)
+            notify("Tata Ulang Selesai", msg)
         end
     end)
 end
 
+tabSmart:CreateSection({ name = "Tata Ulang & Layout Estetik" })
+
+tabSmart:CreateDropdown({
+    name = "Gaya Tata Letak Warnet",
+    options = { "Cybercafe Baris Lurus", "Back-to-Back Island", "Tepi Dinding Semua" },
+    value = "Cybercafe Baris Lurus",
+    flag = "LayoutPreset",
+    callback = function(v) S_FLAGS.layoutPreset = v end,
+})
+
 local tidyRow = tabSmart:CreateGroup({ direction = "Horizontal" })
 tidyRow:CreateButton({
-    name = "Rapikan Meja Estetik",
-    callback = runAestheticTidy,
+    name = "Tata Ulang Total (Semua)",
+    callback = function() runAestheticTidy(true) end,
 })
 tidyRow:CreateButton({
-    name = "Pasang Item Rare di Tas",
+    name = "Rapikan Meja Saja",
+    callback = function() runAestheticTidy(false) end,
+})
+tidyRow:CreateButton({
+    name = "Pasang Rare di Tas",
     callback = function()
         task.spawn(function()
             local prev = S_FLAGS.smartPlaceInv
