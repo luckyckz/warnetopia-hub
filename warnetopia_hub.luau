@@ -3590,17 +3590,17 @@ local function runSmartStepInner(snap, view)
         end
         if nextRoom then
             local isAdaptive = (S_FLAGS.smartMode == "All-in-One Adaptive (Mix Semua)")
-            local wantRoomNow = (spendable >= nextRoom.price and (isAdaptive or avgStationStars >= 2.6))
-                or (S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" and deskCount >= 6)
-                or (isAdaptive and not hasDeskSpace and deskCount >= 5)
-                or (not hasDeskSpace and avgStationStars >= 3.2)
+            local isNextFloor = (nextRoom.floor or 1) > (view.top or 1)
+            -- Only expand room/floor when current space can no longer fit a new desk!
+            local wantRoomNow = (not hasDeskSpace)
+                or (not isNextFloor and S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" and deskCount >= 8 and spendable >= nextRoom.price)
             if wantRoomNow then
                 if spendable >= nextRoom.price then
-                    return act("Expand Room: " .. (nextRoom.buyName or nextRoom.name), function()
+                    return act((isNextFloor and "Upgrade Lantai: " or "Expand Room: ") .. (nextRoom.buyName or nextRoom.name), function()
                         sendAction("buyRoom", { zone = nextRoom.id })
                     end)
                 else
-                    return saving("Room: " .. (nextRoom.buyName or nextRoom.name), nextRoom.price)
+                    return saving((isNextFloor and "Lantai: " or "Room: ") .. (nextRoom.buyName or nextRoom.name), nextRoom.price)
                 end
             end
         end
