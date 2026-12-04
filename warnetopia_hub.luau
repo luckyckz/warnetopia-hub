@@ -822,7 +822,7 @@ S_FLAGS = {
 
     -- Smart Progression & Profit Guard
     smartEnabled = false,
-    smartMode = "Balanced Profit",
+    smartMode = "All-in-One Adaptive (Mix Semua)",
     useManualReserve = false,
     smartReserve = 120000,
     strictSalaryGuard = true,
@@ -2712,8 +2712,8 @@ tabSmart:CreateToggle({
 
 tabSmart:CreateDropdown({
     name = "Progression Strategy",
-    options = { "Balanced Profit", "Max Stars (4-5★)", "Fast Expand (Desks & Rooms)" },
-    value = "Balanced Profit",
+    options = { "All-in-One Adaptive (Mix Semua)", "Balanced Profit", "Max Stars (4-5★)", "Fast Expand (Desks & Rooms)" },
+    value = "All-in-One Adaptive (Mix Semua)",
     flag = "SmartMode",
     callback = function(v) S_FLAGS.smartMode = v end,
 })
@@ -3589,8 +3589,10 @@ local function runSmartStepInner(snap, view)
             end
         end
         if nextRoom then
-            local wantRoomNow = (spendable >= nextRoom.price and avgStationStars >= 2.6)
+            local isAdaptive = (S_FLAGS.smartMode == "All-in-One Adaptive (Mix Semua)")
+            local wantRoomNow = (spendable >= nextRoom.price and (isAdaptive or avgStationStars >= 2.6))
                 or (S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" and deskCount >= 6)
+                or (isAdaptive and not hasDeskSpace and deskCount >= 5)
                 or (not hasDeskSpace and avgStationStars >= 3.2)
             if wantRoomNow then
                 if spendable >= nextRoom.price then
@@ -3605,12 +3607,13 @@ local function runSmartStepInner(snap, view)
     end
 
     -- 7 & 8. 4-PHASE EARLY-TO-ENDGAME ENGINE: Focus-Fire Star Push + Reachable Tier-Jump ROI
-    local function tryExpandStation()
+    local isAdaptive = (S_FLAGS.smartMode == "All-in-One Adaptive (Mix Semua)")
+    local function tryExpandStation(affordableOnly)
         if not (S_FLAGS.smartExpandDesks and hasDeskSpace and activePcs < curCap) then return nil end
         if bagHasDesk or recentDeskBuy then return nil end
         local desks = getUnlockedByKind("desk", level, snap)
         local chosenDesk = Catalog.BY_ID.desk_basic
-        if S_FLAGS.smartMode == "Max Stars (4-5★)" or level >= 12 then
+        if S_FLAGS.smartMode == "Max Stars (4-5★)" or level >= 12 or (isAdaptive and spendable >= 900000) then
             for _, d in ipairs(desks) do
                 if not d.consoleOnly and isOsShopBuyable(d.id, d, snap) and d.price <= math.max(spendable * 0.5, 450000) then
                     chosenDesk = d
@@ -3627,7 +3630,7 @@ local function runSmartStepInner(snap, view)
                         sendAction("buy", { id = chosenDesk.id })
                     end)
                 end
-            elseif S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" or deskCount < 5 then
+            elseif not affordableOnly and (S_FLAGS.smartMode == "Fast Expand (Desks & Rooms)" or deskCount < 5 or (isAdaptive and #(snap.queue or {}) >= 2)) then
                 return function()
                     return saving("New Station (" .. chosenDesk.name .. ")", needTotal)
                 end
@@ -3636,7 +3639,7 @@ local function runSmartStepInner(snap, view)
         return nil
     end
 
-    local function tryBestUpgrade()
+    local function tryBestUpgrade(affordableOnly)
         if not S_FLAGS.smartUpgrade then return nil end
         local kindWeight = {
             unit_pc = S_FLAGS.upUnits and 3.5 or 0,
@@ -3734,7 +3737,7 @@ local function runSmartStepInner(snap, view)
                         sendAction("buy", { id = bestGoal.cand.id })
                     end)
                 end
-            else
+            elseif not affordableOnly then
                 return function()
                     return saving("Upgrade: " .. bestGoal.cand.name, bestGoal.cand.price)
                 end
@@ -3743,20 +3746,76 @@ local function runSmartStepInner(snap, view)
         return nil
     end
 
-    -- Phase 1 (deskCount < 5): expand first. Phase 2 (avg < 3.2): upgrade first! Phase 3/4: balance stars & expansion.
-    local upgradeFirst = S_FLAGS.smartMode == "Max Stars (4-5★)"
-        or (S_FLAGS.smartMode ~= "Fast Expand (Desks & Rooms)" and deskCount >= 5 and (avgStationStars < 3.5 or level >= 5 or ((S_FLAGS.autoStars or S_FLAGS.kaitunMode) and (snap.rep or 0) < S_FLAGS.targetStars)))
+    -- Phase 1..4: Strategy Router (All-in-One Adaptive dynamically blends Profit + Stars + Expand without getting stuck!)
+    if isAdaptive then
+        local queueLen = #(snap.queue or {})
+        local needExpand = (deskCount < 5) or (queueLen >= 2 and activePcs < curCap and hasDeskSpace) or (avgStationStars >= 3.4 and activePcs < curCap and hasDeskSpace)
+        local needStars = ((snap.rep or 0) < S_FLAGS.targetStars) or (avgStationStars < 3.4)
 
-    if upgradeFirst then
-        local up = tryBestUpgrade()
-        if up then return up() end
-        local ex = tryExpandStation()
-        if ex then return ex() end
+        -- First try immediate affordable actions in dynamic bottleneck order (never stall saving while another pillar is buyable!)
+        if needExpand and not (needStars and avgStationStars < 2.8) then
+            local exNow = tryExpandStation(true)
+            if exNow then return exNow() end
+            local upNow = tryBestUpgrade(true)
+            if upNow then return upNow() end
+        else
+            local upNow = tryBestUpgrade(true)
+            if upNow then return upNow() end
+            local exNow = tryExpandStation(true)
+            if exNow then return exNow() end
+        end
+        -- If nothing immediately buyable in Upgrade/Expand, fall through to Facilities & Star Decor below;
+        -- store deferred saving goal if neither Facilities nor Decor buys anything.
+        local deferredSave = needExpand and (tryExpandStation(false) or tryBestUpgrade(false)) or (tryBestUpgrade(false) or tryExpandStation(false))
+        if deferredSave then
+            -- Check affordable facilities/decor first before returning a 'saving' wait!
+            if S_FLAGS.smartAppliances then
+                for _, id in ipairs({ "snack_rack", "stove", "fridge", "coffee_machine", "vending", "arcade" }) do
+                    local item = Catalog.BY_ID[id]
+                    local recentF = recentBuyAt[id] and (os.clock() - recentBuyAt[id] < 6)
+                    if item and isOsShopBuyable(id, item, snap) and (placedCounts[id] or 0) == 0 and (snap.inventory[id] or 0) == 0 and not recentF and level >= (item.level or 1) and spendable >= item.price and findPoseForItem(id, view) then
+                        return act("Buy Facility: " .. item.name, function()
+                            markBuyAttempt(id)
+                            sendAction("buy", { id = id })
+                        end)
+                    end
+                end
+            end
+            if (snap.rep or 0) < S_FLAGS.targetStars then
+                local dCount = 0
+                for _, rec in pairs(view.objects) do
+                    local d = Catalog.BY_ID[rec.id]
+                    if d and d.kind == "decor" then dCount += 1 end
+                end
+                if dCount < 12 then
+                    for _, d in ipairs(getUnlockedByKind("decor", level, snap)) do
+                        local recentD = recentBuyAt[d.id] and (os.clock() - recentBuyAt[d.id] < 6)
+                        if (d.deco or 0) > 0 and d.cat ~= "home" and not d.needsHome and (snap.inventory[d.id] or 0) == 0 and not recentD and spendable >= d.price and findPoseForItem(d.id, view) then
+                            return act("Adaptive Star Decor: " .. d.name, function()
+                                markBuyAttempt(d.id)
+                                sendAction("buy", { id = d.id })
+                            end)
+                        end
+                    end
+                end
+            end
+            return deferredSave()
+        end
     else
-        local ex = tryExpandStation()
-        if ex then return ex() end
-        local up = tryBestUpgrade()
-        if up then return up() end
+        local upgradeFirst = S_FLAGS.smartMode == "Max Stars (4-5★)"
+            or (S_FLAGS.smartMode ~= "Fast Expand (Desks & Rooms)" and deskCount >= 5 and (avgStationStars < 3.5 or level >= 5 or ((S_FLAGS.autoStars or S_FLAGS.kaitunMode) and (snap.rep or 0) < S_FLAGS.targetStars)))
+
+        if upgradeFirst then
+            local up = tryBestUpgrade(false)
+            if up then return up() end
+            local ex = tryExpandStation(false)
+            if ex then return ex() end
+        else
+            local ex = tryExpandStation(false)
+            if ex then return ex() end
+            local up = tryBestUpgrade(false)
+            if up then return up() end
+        end
     end
 
     -- 9. GOAL: Profit & Star Facilities (with duplicate-buy cooldown guard)
@@ -3780,7 +3839,7 @@ local function runSmartStepInner(snap, view)
     end
 
     -- 10. Star Decor Boost when rating < Target Stars (sort by ratio first, check pose only on top candidates)
-    if (S_FLAGS.autoStars or S_FLAGS.kaitunMode or S_FLAGS.smartMode == "Max Stars (4-5★)") and (snap.rep or 0) < S_FLAGS.targetStars then
+    if (S_FLAGS.autoStars or S_FLAGS.kaitunMode or isAdaptive or S_FLAGS.smartMode == "Max Stars (4-5★)") and (snap.rep or 0) < S_FLAGS.targetStars then
         local decoCount = 0
         for _, rec in pairs(view.objects) do
             local d = Catalog.BY_ID[rec.id]
