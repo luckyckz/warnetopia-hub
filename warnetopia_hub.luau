@@ -5720,13 +5720,8 @@ task.spawn(function()
                 sendAction("offlineClaim", {})
             end
 
-            if (S_FLAGS.autoDayContinue or kOn) then
-                local w = findWindowsRef()
-                if w and w.modal and w.modal.Parent and w.closeModal then
-                    pcall(function() w:closeModal() end)
-                    sendAction("dayContinue", {})
-                end
-            end
+            -- Note: DayReport is already handled by Remotes.DayReport.OnClientEvent above.
+            -- Do NOT blindly close w.modal here because Bag (Tas) & WarnetOS also use w.modal!
 
             if (S_FLAGS.autoOpen or kOn) and not snap.open then
                 local hour = math.min(1440, (LocalPlayer:GetAttribute("ClockBase") or 480) + (workspace:GetServerTimeNow() - (LocalPlayer:GetAttribute("ClockT0") or 0)) * (LocalPlayer:GetAttribute("ClockRate") or 0)) / 60
